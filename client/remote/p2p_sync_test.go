@@ -570,3 +570,81 @@ func TestCloudToP2PFailover(t *testing.T) {
 		t.Fatalf("timed out waiting for P2P failover update")
 	}
 }
+
+func TestP2PInitialRequestStateReceivesCachedLeaderState(t *testing.T) {
+	srv, addr, stop := startEmbeddedP2PServer(t)
+	defer stop()
+
+	const concertID = "cached-state-concert"
+	srv.BroadcastLocal(&syncpb.SyncRequest{
+		ConcertId:    concertID,
+		Action:       syncpb.ActionType_STATE_UPDATE,
+		ItemIndex:    2,
+		PageNumber:   7,
+		TimerSeconds: 180,
+		IsLeader:     true,
+		Payload:      "running",
+	})
+
+	follower := connectP2PFollower(t, addr, concertID)
+	defer follower.close()
+
+	select {
+	case msg := <-follower.recvCh:
+		if msg.GetAction() != syncpb.ActionType_STATE_UPDATE ||
+			msg.GetItemIndex() != 2 ||
+			msg.GetPageNumber() != 7 ||
+			msg.GetTimerSeconds() != 180 ||
+			msg.GetPayload() != "running" {
+			t.Fatalf("unexpected cached state on join: %+v", msg)
+		}
+	case err := <-follower.errCh:
+		t.Fatalf("follower stream error: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for cached leader state on P2P join")
+	}
+}
+
+func TestP2PDiscovery_SenderIPFallbackAndMultiLocalIP(t *testing.T) {
+	srv := NewServer(0, nil, "MultiNIC")
+
+	// Loopback IP in packet falls back to UDP remoteAddr IP
+	if ok := srv.handleP2PPacketFrom("DMS_P2P|c-lan|127.0.0.1|50052", "192.168.10.22", []string{"192.168.10.10", "172.20.10.5"}); !ok {
+		t.Fatalf("expected loopback packet IP to fall back to senderIP")
+	}
+	peer, found := srv.GetPeerForConcert("c-lan")
+	if !found || peer.IP != "192.168.10.22" || peer.Port != 50052 {
+		t.Fatalf("unexpected peer after fallback: found=%v peer=%+v", found, peer)
+	}
+
+	// Self packet matching any local interface IP must be ignored
+	if ok := srv.handleP2PPacketFrom("DMS_P2P|c-self|172.20.10.5|50052", "172.20.10.5", []string{"192.168.10.10", "172.20.10.5"}); ok {
+		t.Errorf("expected packet from secondary local NIC IP to be ignored")
+	}
+	if _, found := srv.GetPeerForConcert("c-self"); found {
+		t.Errorf("secondary local NIC IP must not register as peer")
+	}
+}
+
+func TestP2PServer_StopAndPortFallback(t *testing.T) {
+	srv1 := NewServer(0, nil, "Stand1")
+	srv1.grpcPort = 0
+	srv1.Start()
+	defer srv1.Stop()
+
+	p1 := srv1.GetGRPCPort()
+	if p1 <= 0 {
+		t.Fatalf("expected bound gRPC port > 0, got %d", p1)
+	}
+
+	// Force srv2 to request the already-bound port p1 -> must fall back to a distinct port
+	srv2 := NewServer(0, nil, "Stand2")
+	srv2.grpcPort = p1
+	srv2.Start()
+	defer srv2.Stop()
+
+	p2 := srv2.GetGRPCPort()
+	if p2 <= 0 || p2 == p1 {
+		t.Fatalf("expected srv2 to fall back to a distinct ephemeral gRPC port, got p2=%d (p1=%d)", p2, p1)
+	}
+}

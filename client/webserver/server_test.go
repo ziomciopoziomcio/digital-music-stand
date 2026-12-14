@@ -130,3 +130,25 @@ func TestWebserver_PINStateMachineAndPDFUpload(t *testing.T) {
 		t.Errorf("uploaded file content mismatch: got %q, want %q", string(savedBytes), string(pdfBytes))
 	}
 }
+
+func TestWebserver_NetworkAddressHelpers(t *testing.T) {
+	bcasts := webserver.GetBroadcastAddresses()
+	if len(bcasts) == 0 {
+		t.Fatalf("expected at least 255.255.255.255 from GetBroadcastAddresses")
+	}
+	hasLimited := false
+	for _, ip := range bcasts {
+		if ip.String() == "255.255.255.255" {
+			hasLimited = true
+		}
+	}
+	if !hasLimited {
+		t.Errorf("expected 255.255.255.255 in broadcast addresses, got %v", bcasts)
+	}
+
+	localIP := webserver.GetLocalIP()
+	if localIP == "" {
+		t.Errorf("expected non-empty GetLocalIP()")
+	}
+	_ = webserver.GetLocalIPv4Addresses()
+}

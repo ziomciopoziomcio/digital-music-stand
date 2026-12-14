@@ -53,6 +53,11 @@ type PairRequest struct {
 	ResponseChan chan bool
 }
 
+type p2pStreamWrapper struct {
+	stream syncpb.LiveSyncService_SyncConcertStreamServer
+	mu     sync.Mutex
+}
+
 type Server struct {
 	syncpb.UnimplementedLiveSyncServiceServer
 	mu          sync.RWMutex
@@ -63,15 +68,20 @@ type Server struct {
 	ProfileName     string
 	PairRequestChan chan PairRequest
 
-	server       *http.Server
-	port         int
-	db           *localdb.DBManager
-	grpcServer   *grpc.Server
-	grpcPort     int
-	localStreams map[string]map[syncpb.LiveSyncService_SyncConcertStreamServer]bool
-	peers        map[string]PeerInfo
-	isLeading    bool
-	activeCID    string
+	server           *http.Server
+	port             int
+	db               *localdb.DBManager
+	grpcServer       *grpc.Server
+	grpcPort         int
+	localStreams     map[string]map[syncpb.LiveSyncService_SyncConcertStreamServer]*p2pStreamWrapper
+	lastLeaderState  map[string]*syncpb.SyncResponse
+	peers            map[string]PeerInfo
+	isLeading        bool
+	activeCID        string
+	udpDiscoveryConn *net.UDPConn
+	p2pListenConn    *net.UDPConn
+	stopChan         chan struct{}
+	stopOnce         sync.Once
 }
 
 func NewServer(port int, db *localdb.DBManager, profileName string) *Server {
@@ -84,8 +94,10 @@ func NewServer(port int, db *localdb.DBManager, profileName string) *Server {
 		port:            port,
 		db:              db,
 		grpcPort:        50052,
-		localStreams:    make(map[string]map[syncpb.LiveSyncService_SyncConcertStreamServer]bool),
+		localStreams:    make(map[string]map[syncpb.LiveSyncService_SyncConcertStreamServer]*p2pStreamWrapper),
+		lastLeaderState: make(map[string]*syncpb.SyncResponse),
 		peers:           make(map[string]PeerInfo),
+		stopChan:        make(chan struct{}),
 	}
 }
 
@@ -99,74 +111,158 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
+func (s *Server) GetGRPCPort() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.grpcPort
+}
+
 func (s *Server) Start() {
+	s.mu.Lock()
 	s.server = &http.Server{Addr: fmt.Sprintf("0.0.0.0:%d", s.port), Handler: s.Handler()}
+	httpSrv := s.server
+	desiredGRPCPort := s.grpcPort
+	s.mu.Unlock()
 
-	go s.server.ListenAndServe()
+	go httpSrv.ListenAndServe()
 	go s.startUDPDiscovery()
+	go s.p2pListenLoop()
 
-	lis, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", s.grpcPort))
+	lis, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", desiredGRPCPort))
+	if err != nil {
+		lis, err = net.Listen("tcp4", "0.0.0.0:0")
+	}
 	if err == nil {
+		tcpAddr, ok := lis.Addr().(*net.TCPAddr)
+		s.mu.Lock()
+		if ok && tcpAddr.Port > 0 {
+			s.grpcPort = tcpAddr.Port
+		}
 		s.grpcServer = grpc.NewServer()
 		syncpb.RegisterLiveSyncServiceServer(s.grpcServer, s)
-		go s.grpcServer.Serve(lis)
+		gs := s.grpcServer
+		s.mu.Unlock()
+
+		go gs.Serve(lis)
 		go s.p2pBroadcastLoop()
-		go s.p2pListenLoop()
+	}
+}
+
+func (s *Server) Stop() {
+	s.stopOnce.Do(func() {
+		close(s.stopChan)
+	})
+	s.mu.Lock()
+	httpSrv := s.server
+	gs := s.grpcServer
+	udpDisc := s.udpDiscoveryConn
+	p2pListen := s.p2pListenConn
+	s.server = nil
+	s.grpcServer = nil
+	s.udpDiscoveryConn = nil
+	s.p2pListenConn = nil
+	s.mu.Unlock()
+
+	if httpSrv != nil {
+		_ = httpSrv.Close()
+	}
+	if gs != nil {
+		gs.Stop()
+	}
+	if udpDisc != nil {
+		_ = udpDisc.Close()
+	}
+	if p2pListen != nil {
+		_ = p2pListen.Close()
 	}
 }
 
 func (s *Server) SetLeading(concertID string, leading bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !leading && s.activeCID != "" {
+		delete(s.lastLeaderState, s.activeCID)
+	}
 	s.isLeading = leading
 	s.activeCID = concertID
 }
 
 func (s *Server) p2pBroadcastLoop() {
-	addr, _ := net.ResolveUDPAddr("udp4", "255.255.255.255:8091")
-	conn, _ := net.DialUDP("udp4", nil, addr)
-	if conn == nil {
+	conn, err := net.ListenPacket("udp4", ":0")
+	if err != nil {
 		return
 	}
 	defer conn.Close()
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 
 	for {
 		s.mu.RLock()
 		leading := s.isLeading
 		cid := s.activeCID
+		port := s.grpcPort
 		s.mu.RUnlock()
 
-		if leading && cid != "" {
+		if leading && cid != "" && port > 0 {
 			ip := webserver.GetLocalIP()
-			msg := fmt.Sprintf("DMS_P2P|%s|%s|%d", cid, ip, s.grpcPort)
-			conn.Write([]byte(msg))
+			msg := []byte(fmt.Sprintf("DMS_P2P|%s|%s|%d", cid, ip, port))
+			for _, bcastIP := range webserver.GetBroadcastAddresses() {
+				dst := &net.UDPAddr{IP: bcastIP, Port: 8091}
+				_, _ = conn.WriteTo(msg, dst)
+			}
 		}
-		time.Sleep(2 * time.Second)
+
+		select {
+		case <-s.stopChan:
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
 func (s *Server) handleP2PPacket(raw string, localIP string) bool {
-	parts := strings.Split(raw, "|")
-	if len(parts) == 4 && parts[0] == "DMS_P2P" {
-		cid := parts[1]
-		ip := parts[2]
-		port, _ := strconv.Atoi(parts[3])
+	var localIPs []string
+	if localIP != "" {
+		localIPs = []string{localIP}
+	}
+	return s.handleP2PPacketFrom(raw, "", localIPs)
+}
 
-		if ip == localIP {
+func (s *Server) handleP2PPacketFrom(raw string, senderIP string, localIPs []string) bool {
+	parts := strings.Split(strings.TrimSpace(raw), "|")
+	if len(parts) != 4 || parts[0] != "DMS_P2P" {
+		return false
+	}
+
+	cid := parts[1]
+	ip := parts[2]
+	port, err := strconv.Atoi(parts[3])
+	if err != nil || cid == "" || port <= 0 {
+		return false
+	}
+
+	if ip == "" || ip == "127.0.0.1" || ip == "0.0.0.0" {
+		ip = senderIP
+	}
+	if ip == "" {
+		return false
+	}
+	for _, lip := range localIPs {
+		if ip == lip {
 			return false
 		}
-
-		s.mu.Lock()
-		s.peers[cid] = PeerInfo{
-			IP:        ip,
-			Port:      port,
-			ConcertID: cid,
-			LastSeen:  time.Now(),
-		}
-		s.mu.Unlock()
-		return true
 	}
-	return false
+
+	s.mu.Lock()
+	s.peers[cid] = PeerInfo{
+		IP:        ip,
+		Port:      port,
+		ConcertID: cid,
+		LastSeen:  time.Now(),
+	}
+	s.mu.Unlock()
+	return true
 }
 
 func (s *Server) p2pListenLoop() {
@@ -175,14 +271,28 @@ func (s *Server) p2pListenLoop() {
 	if err != nil {
 		return
 	}
+
+	s.mu.Lock()
+	s.p2pListenConn = conn
+	s.mu.Unlock()
 	defer conn.Close()
 
 	buf := make([]byte, 1024)
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
-		if err == nil {
-			s.handleP2PPacket(string(buf[:n]), webserver.GetLocalIP())
+		select {
+		case <-s.stopChan:
+			return
+		default:
 		}
+		n, remoteAddr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		senderIP := ""
+		if remoteAddr != nil && remoteAddr.IP != nil {
+			senderIP = remoteAddr.IP.String()
+		}
+		s.handleP2PPacketFrom(string(buf[:n]), senderIP, webserver.GetLocalIPv4Addresses())
 	}
 }
 
@@ -211,27 +321,46 @@ func (s *Server) GetPeerForConcert(concertID string) (PeerInfo, bool) {
 	return PeerInfo{}, false
 }
 
+func cloneSyncResponse(src *syncpb.SyncResponse) *syncpb.SyncResponse {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
 func (s *Server) SyncConcertStream(stream syncpb.LiveSyncService_SyncConcertStreamServer) error {
 	req, err := stream.Recv()
 	if err != nil {
 		return err
 	}
 	cid := req.GetConcertId()
+	wrapper := &p2pStreamWrapper{stream: stream}
 
 	s.mu.Lock()
 	if s.localStreams[cid] == nil {
-		s.localStreams[cid] = make(map[syncpb.LiveSyncService_SyncConcertStreamServer]bool)
+		s.localStreams[cid] = make(map[syncpb.LiveSyncService_SyncConcertStreamServer]*p2pStreamWrapper)
 	}
-	s.localStreams[cid][stream] = true
+	s.localStreams[cid][stream] = wrapper
+	cached := cloneSyncResponse(s.lastLeaderState[cid])
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
 		if s.localStreams[cid] != nil {
 			delete(s.localStreams[cid], stream)
+			if len(s.localStreams[cid]) == 0 {
+				delete(s.localStreams, cid)
+			}
 		}
 		s.mu.Unlock()
 	}()
+
+	if cached != nil {
+		wrapper.mu.Lock()
+		_ = wrapper.stream.Send(cached)
+		wrapper.mu.Unlock()
+	}
 
 	for {
 		req, err := stream.Recv()
@@ -240,6 +369,18 @@ func (s *Server) SyncConcertStream(stream syncpb.LiveSyncService_SyncConcertStre
 		}
 		if err != nil {
 			return err
+		}
+
+		if req.GetAction() == syncpb.ActionType_REQUEST_STATE {
+			s.mu.RLock()
+			stateResp := cloneSyncResponse(s.lastLeaderState[cid])
+			s.mu.RUnlock()
+			if stateResp != nil {
+				wrapper.mu.Lock()
+				_ = wrapper.stream.Send(stateResp)
+				wrapper.mu.Unlock()
+			}
+			continue
 		}
 
 		resp := &syncpb.SyncResponse{
@@ -255,13 +396,19 @@ func (s *Server) SyncConcertStream(stream syncpb.LiveSyncService_SyncConcertStre
 		}
 
 		s.mu.RLock()
-		streams := s.localStreams[cid]
+		room := s.localStreams[cid]
+		targets := make([]*p2pStreamWrapper, 0, len(room))
+		for st, w := range room {
+			if st != stream {
+				targets = append(targets, w)
+			}
+		}
 		s.mu.RUnlock()
 
-		for st := range streams {
-			if st != stream {
-				_ = st.Send(resp)
-			}
+		for _, w := range targets {
+			w.mu.Lock()
+			_ = w.stream.Send(resp)
+			w.mu.Unlock()
 		}
 	}
 }
@@ -280,12 +427,23 @@ func (s *Server) BroadcastLocal(req *syncpb.SyncRequest) {
 		Payload:      req.GetPayload(),
 	}
 
-	s.mu.RLock()
-	streams := s.localStreams[cid]
-	s.mu.RUnlock()
+	s.mu.Lock()
+	if req.GetAction() == syncpb.ActionType_STATE_UPDATE && req.GetIsLeader() {
+		s.lastLeaderState[cid] = cloneSyncResponse(resp)
+	} else if req.GetAction() == syncpb.ActionType_STOP_LEADING {
+		delete(s.lastLeaderState, cid)
+	}
+	room := s.localStreams[cid]
+	targets := make([]*p2pStreamWrapper, 0, len(room))
+	for _, w := range room {
+		targets = append(targets, w)
+	}
+	s.mu.Unlock()
 
-	for st := range streams {
-		_ = st.Send(resp)
+	for _, w := range targets {
+		w.mu.Lock()
+		_ = w.stream.Send(resp)
+		w.mu.Unlock()
 	}
 }
 
@@ -428,6 +586,9 @@ func (s *Server) startUDPDiscovery() {
 	if err != nil {
 		return
 	}
+	s.mu.Lock()
+	s.udpDiscoveryConn = conn
+	s.mu.Unlock()
 	defer conn.Close()
 
 	s.serveUDPDiscovery(conn)
