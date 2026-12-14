@@ -29,6 +29,44 @@ import (
 	"github.com/ziomciopoziomcio/digital-music-stand/contracts/gen/syncpb"
 )
 
+type setlistHighlightState struct {
+	mu      sync.Mutex
+	buttons []*TouchButton
+}
+
+func (s *setlistHighlightState) attach(buttons []*TouchButton, activeIdx int) {
+	s.mu.Lock()
+	s.buttons = append([]*TouchButton(nil), buttons...)
+	s.mu.Unlock()
+	s.updateActive(activeIdx)
+}
+
+func (s *setlistHighlightState) updateActive(activeIdx int) {
+	s.mu.Lock()
+	buttons := append([]*TouchButton(nil), s.buttons...)
+	s.mu.Unlock()
+
+	for i, btn := range buttons {
+		if btn == nil {
+			continue
+		}
+		if i == activeIdx {
+			btn.Importance = widget.HighImportance
+			btn.SetIcon(theme.MediaPlayIcon())
+		} else {
+			btn.Importance = widget.MediumImportance
+			btn.SetIcon(nil)
+		}
+		btn.Refresh()
+	}
+}
+
+func (s *setlistHighlightState) detach() {
+	s.mu.Lock()
+	s.buttons = nil
+	s.mu.Unlock()
+}
+
 func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remoteServer *remote.Server, goBack func(), openSetup func(editingConcert *localdb.Concert), onDeleteConcert func(), forceSync func(), showLockScreen func(), verifyPin func(string) bool, prefToken string, prefServer string, profilePath string) *fyne.Container {
 	contentWrapper := container.NewMax()
 	var showConcertList func()
@@ -252,6 +290,8 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		var p2pCancel context.CancelFunc
 		var syncStreamCloud syncpb.LiveSyncService_SyncConcertStreamClient
 
+		var syncMu sync.Mutex
+		var lastCloudLeaderMsg time.Time
 		var isConnectedCloud bool
 		var isConnectedP2P bool
 		var wantsToSync bool
@@ -290,6 +330,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		var currentPdfMgr *pdf.Manager
 		var viewerSize fyne.Size
 		var activeTimerStopChan chan struct{}
+		setlistHighlight := &setlistHighlightState{}
 
 		formatTimerText := func(sec int) string {
 			if sec < 0 {
@@ -439,6 +480,15 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		}
 
 		updateSyncUI = func() {
+			syncMu.Lock()
+			want := wantsToSync
+			cloudOK := isConnectedCloud
+			p2pOK := isConnectedP2P
+			leading := isLeader
+			prevMode := previewMode
+			follow := autoFollow
+			syncMu.Unlock()
+
 			syncStatusLabel.Hide()
 			syncNowBtn.Hide()
 			joinBtn.Hide()
@@ -448,7 +498,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 			cancelBtn.Hide()
 			exitSyncBtn.Hide()
 
-			if !wantsToSync {
+			if !want {
 				syncStatusLabel.SetText("Offline")
 				syncStatusLabel.Show()
 				joinBtn.Show()
@@ -460,16 +510,16 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 			exitSyncBtn.Show()
 
 			connText := "Searching..."
-			if isConnectedCloud && isConnectedP2P {
+			if cloudOK && p2pOK {
 				connText = "Cloud & P2P"
-			} else if isConnectedCloud {
+			} else if cloudOK {
 				connText = "Cloud"
-			} else if isConnectedP2P {
+			} else if p2pOK {
 				connText = "P2P LAN"
 			}
 
-			if isLeader {
-				if previewMode {
+			if leading {
+				if prevMode {
 					syncStatusLabel.SetText(fmt.Sprintf("PREVIEW (%s)", connText))
 					pushBtn.Show()
 					cancelBtn.Show()
@@ -478,7 +528,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 					previewBtn.Show()
 				}
 			} else {
-				if autoFollow {
+				if follow {
 					syncStatusLabel.SetText(fmt.Sprintf("Following (%s)", connText))
 				} else {
 					diffStr := ""
@@ -673,10 +723,12 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 				return false
 			}
 
+			syncMu.Lock()
 			cloudConn = conn
 			cloudCancel = cancel
 			syncStreamCloud = stream
 			isConnectedCloud = true
+			syncMu.Unlock()
 
 			_ = stream.Send(&syncpb.SyncRequest{
 				ConcertId: concert.ID,
@@ -694,9 +746,17 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 					if err != nil {
 						break
 					}
+					act := msg.GetAction()
+					if (act == syncpb.ActionType_STATE_UPDATE && msg.GetIsLeader()) || act == syncpb.ActionType_METRONOME_TICK {
+						syncMu.Lock()
+						lastCloudLeaderMsg = time.Now()
+						syncMu.Unlock()
+					}
 					handleSyncMessage(msg)
 				}
+				syncMu.Lock()
 				isConnectedCloud = false
+				syncMu.Unlock()
 				updateSyncUI()
 			}()
 
@@ -718,9 +778,11 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 				return false
 			}
 
+			syncMu.Lock()
 			p2pConn = conn
 			p2pCancel = cancel
 			isConnectedP2P = true
+			syncMu.Unlock()
 
 			_ = stream.Send(&syncpb.SyncRequest{
 				ConcertId: concert.ID,
@@ -734,14 +796,41 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 					if err != nil {
 						break
 					}
-					if !isConnectedCloud {
+					syncMu.Lock()
+					cloudActive := isConnectedCloud && !lastCloudLeaderMsg.IsZero() && time.Since(lastCloudLeaderMsg) <= 3*time.Second
+					syncMu.Unlock()
+					if !cloudActive {
 						handleSyncMessage(msg)
 					}
 				}
+				syncMu.Lock()
 				isConnectedP2P = false
+				syncMu.Unlock()
 				updateSyncUI()
 			}()
 			return true
+		}
+
+		attemptSyncConnections := func() {
+			syncMu.Lock()
+			want := wantsToSync
+			cloudOK := isConnectedCloud
+			p2pOK := isConnectedP2P
+			leading := isLeader
+			syncMu.Unlock()
+
+			if !want {
+				return
+			}
+			if !cloudOK && connectCloud() {
+				updateSyncUI()
+			}
+			if !leading && !p2pOK {
+				peer, found := remoteServer.GetPeerForConcert(concert.ID)
+				if found && connectP2P(peer.IP, peer.Port) {
+					updateSyncUI()
+				}
+			}
 		}
 
 		go func() {
@@ -750,6 +839,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 			for {
 				select {
 				case <-stopClockChan:
+					syncMu.Lock()
 					if isConnectedCloud {
 						cloudCancel()
 						cloudConn.Close()
@@ -758,43 +848,36 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 						p2pCancel()
 						p2pConn.Close()
 					}
+					syncMu.Unlock()
 					return
 				case <-ticker.C:
-					if !wantsToSync {
-						continue
-					}
-					if !isConnectedCloud {
-						if connectCloud() {
-							updateSyncUI()
-						}
-					}
-					if !isLeader && !isConnectedP2P {
-						peer, found := remoteServer.GetPeerForConcert(concert.ID)
-						if found {
-							if connectP2P(peer.IP, peer.Port) {
-								updateSyncUI()
-							}
-						}
-					}
+					attemptSyncConnections()
 				}
 			}
 		}()
 
 		joinBtn.OnTapped = func() {
+			syncMu.Lock()
 			wantsToSync = true
 			isLeader = false
 			autoFollow = true
+			syncMu.Unlock()
 			remoteServer.SetLeading("", false)
 			updateSyncUI()
+			go attemptSyncConnections()
 		}
 
 		leadBtn.OnTapped = func() {
+			syncMu.Lock()
 			wantsToSync = true
 			isLeader = true
 			autoFollow = false
 			previewMode = false
+			syncMu.Unlock()
 			remoteServer.SetLeading(concert.ID, true)
+			sendStateUpdate()
 			updateSyncUI()
+			go attemptSyncConnections()
 		}
 
 		previewBtn.OnTapped = func() {
@@ -821,18 +904,46 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		}
 
 		exitSyncBtn.OnTapped = func() {
+			syncMu.Lock()
+			wasLeader := isLeader
 			wantsToSync = false
 			isLeader = false
-			remoteServer.SetLeading("", false)
+			lastCloudLeaderMsg = time.Time{}
+			var cc func()
+			var cConn *grpc.ClientConn
 			if isConnectedCloud {
-				cloudCancel()
-				cloudConn.Close()
+				cc = cloudCancel
+				cConn = cloudConn
 				isConnectedCloud = false
 			}
+			var pc func()
+			var pConn *grpc.ClientConn
 			if isConnectedP2P {
-				p2pCancel()
-				p2pConn.Close()
+				pc = p2pCancel
+				pConn = p2pConn
 				isConnectedP2P = false
+			}
+			syncMu.Unlock()
+
+			remoteServer.SetLeading("", false)
+			if wasLeader {
+				remoteServer.BroadcastLocal(&syncpb.SyncRequest{
+					ConcertId: concert.ID,
+					Action:    syncpb.ActionType_STOP_LEADING,
+					IsLeader:  true,
+				})
+			}
+			if cc != nil {
+				cc()
+			}
+			if cConn != nil {
+				cConn.Close()
+			}
+			if pc != nil {
+				pc()
+			}
+			if pConn != nil {
+				pConn.Close()
 			}
 			updateSyncUI()
 		}
@@ -1062,6 +1173,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 
 		loadCurrentSong = func(startAtEnd bool) {
 			stopCurrentTimer()
+			setlistHighlight.updateActive(currentSongIdx)
 			if metroAudio != nil {
 				metroAudio.Stop()
 			}
@@ -1282,6 +1394,11 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		exitConcertBtn = NewTouchButtonWithIcon("Exit", theme.CancelIcon(), func() {
 			if isLeader {
 				remoteServer.SetLeading("", false)
+				remoteServer.BroadcastLocal(&syncpb.SyncRequest{
+					ConcertId: concert.ID,
+					Action:    syncpb.ActionType_STOP_LEADING,
+					IsLeader:  true,
+				})
 			}
 			wantsToSync = false
 
@@ -1343,6 +1460,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		var setlistDialog dialog.Dialog
 		setlistBtn := NewTouchButtonWithIcon("Setlist", theme.ListIcon(), func() {
 			var items []fyne.CanvasObject
+			var buttons []*TouchButton
 			for i, title := range setlistTitles {
 				idx := i
 				btn := NewTouchButton(fmt.Sprintf("%d. %s", idx+1, title), func() {
@@ -1357,14 +1475,15 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 						setlistDialog.Hide()
 					}
 				})
-				if idx == currentSongIdx {
-					btn.Importance = widget.HighImportance
-					btn.SetIcon(theme.MediaPlayIcon())
-				}
+				buttons = append(buttons, btn)
 				items = append(items, btn)
 			}
+			setlistHighlight.attach(buttons, currentSongIdx)
 			scroll := container.NewVScroll(container.NewVBox(items...))
 			setlistDialog = dialog.NewCustom("Concert Setlist", "Close", scroll, w)
+			setlistDialog.SetOnClosed(func() {
+				setlistHighlight.detach()
+			})
 
 			winSize := w.Canvas().Size()
 			targetWidth := float32(350)

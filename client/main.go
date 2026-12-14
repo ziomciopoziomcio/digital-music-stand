@@ -166,6 +166,8 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 
 	onSwitchProfile := func() {
 		cancelSession()
+		remoteServer.Stop()
+		_ = dbMgr.Close()
 		ui.ApplyAppTheme(myApp, "blue")
 		ui.ShowProfileSelector(myWindow, myApp, pm, func(newProfileID string) {
 			launchProfileSession(myWindow, myApp, pm, newProfileID)

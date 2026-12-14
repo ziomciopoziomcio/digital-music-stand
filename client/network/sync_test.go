@@ -141,12 +141,27 @@ func (f *fakeConcertServiceClient) CreateConcert(ctx context.Context, in *concer
 	defer f.mu.Unlock()
 	id := in.GetId()
 	chk := "chk-concert-created"
+	items := make([]*concertpb.ConcertItem, 0, len(in.GetItems()))
+	for idx, it := range in.GetItems() {
+		itemID := it.GetId()
+		if itemID == "" {
+			itemID = "srv-item-" + string(rune('a'+idx))
+		}
+		items = append(items, &concertpb.ConcertItem{
+			Id:          itemID,
+			Order:       it.GetOrder(),
+			ScoreId:     it.ScoreId,
+			BreakMin:    it.BreakMin,
+			CustomTitle: it.CustomTitle,
+		})
+	}
 	f.concerts[id] = &concertpb.Concert{
 		Id:        id,
 		Name:      in.GetName(),
 		Location:  in.GetLocation(),
 		StartTime: in.GetStartTime(),
 		Checksum:  chk,
+		Items:     items,
 		IsOwner:   true,
 		CanEdit:   true,
 	}
@@ -164,8 +179,24 @@ func (f *fakeConcertServiceClient) UpdateConcert(ctx context.Context, in *concer
 	c.Name = in.GetName()
 	c.Location = in.GetLocation()
 	c.StartTime = in.GetStartTime()
-	c.Items = nil
-	c.Checksum = "chk-concert-updated"
+	if len(in.GetItems()) > 0 {
+		items := make([]*concertpb.ConcertItem, 0, len(in.GetItems()))
+		for idx, it := range in.GetItems() {
+			itemID := it.GetId()
+			if itemID == "" {
+				itemID = "srv-upd-" + string(rune('a'+idx))
+			}
+			items = append(items, &concertpb.ConcertItem{
+				Id:          itemID,
+				Order:       it.GetOrder(),
+				ScoreId:     it.ScoreId,
+				BreakMin:    it.BreakMin,
+				CustomTitle: it.CustomTitle,
+			})
+		}
+		c.Items = items
+	}
+	c.Checksum = "chk-concert-updated-" + string(rune('0'+len(c.Items)))
 	f.updatedCalls = append(f.updatedCalls, in.GetId())
 	return &concertpb.UpdateConcertResponse{Checksum: c.Checksum}, nil
 }
@@ -407,5 +438,79 @@ func TestSynchronizeConcerts_AllFourBidirectionalCasesAndAliasCustomTitleSurviva
 	}
 	if len(upd.Items) != 1 || upd.Items[0].CustomTitle != "My Local Break Label" {
 		t.Errorf("concert item CustomTitle lost after SynchronizeConcerts: %+v", upd.Items)
+	}
+}
+
+func TestSynchronizeConcerts_EditSetlistAndSharedAccountReceivesAllItems(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	dbA, err := localdb.NewDBManager(filepath.Join(dirA, "owner.db"))
+	if err != nil {
+		t.Fatalf("NewDBManager A: %v", err)
+	}
+	t.Cleanup(func() { _ = dbA.Close() })
+
+	dbB, err := localdb.NewDBManager(filepath.Join(dirB, "shared.db"))
+	if err != nil {
+		t.Fatalf("NewDBManager B: %v", err)
+	}
+	t.Cleanup(func() { _ = dbB.Close() })
+
+	fakeSrv := newFakeConcertClient()
+	t.Chdir(dirA)
+	srcPDF := filepath.Join(dirA, "piece.pdf")
+	_ = os.WriteFile(srcPDF, []byte("%PDF-1.4\n%%EOF\n"), 0644)
+	s1, _ := dbA.AddScore("Piece 1", srcPDF)
+	s2, _ := dbA.AddScore("Piece 2", srcPDF)
+
+	break10 := 10
+	cid, err := dbA.AddConcert("Editable Setlist", "Hall", "19:30", []localdb.SetlistItem{
+		{ScoreID: &s1},
+		{BreakMin: &break10, CustomTitle: "First Break"},
+		{ScoreID: &s2},
+	})
+	if err != nil {
+		t.Fatalf("AddConcert: %v", err)
+	}
+
+	// Owner syncs initial 3-item concert
+	if err := network.SynchronizeConcerts(context.Background(), fakeSrv, dbA); err != nil {
+		t.Fatalf("initial sync A: %v", err)
+	}
+	if len(fakeSrv.concerts[cid].Items) != 3 {
+		t.Fatalf("expected 3 items pushed atomically on CreateConcert, got %d", len(fakeSrv.concerts[cid].Items))
+	}
+
+	// Owner edits setlist locally: remove First Break, swap order [s2, s1]
+	if err := dbA.UpdateConcert(cid, "Editable Setlist", "Hall", "19:30", []localdb.SetlistItem{
+		{ScoreID: &s2},
+		{ScoreID: &s1},
+	}); err != nil {
+		t.Fatalf("UpdateConcert: %v", err)
+	}
+	if err := network.SynchronizeConcerts(context.Background(), fakeSrv, dbA); err != nil {
+		t.Fatalf("edit sync A: %v", err)
+	}
+	if len(fakeSrv.concerts[cid].Items) != 2 {
+		t.Fatalf("expected exactly 2 items after edit (no duplicates), got %d", len(fakeSrv.concerts[cid].Items))
+	}
+
+	// Shared account B syncs from server -> receives both items (never 0)
+	fakeSrv.concerts[cid].IsOwner = false
+	fakeSrv.concerts[cid].CanEdit = false
+	if err := network.SynchronizeConcerts(context.Background(), fakeSrv, dbB); err != nil {
+		t.Fatalf("sync B: %v", err)
+	}
+	concertsB, err := dbB.GetConcerts()
+	if err != nil || len(concertsB) != 1 {
+		t.Fatalf("GetConcerts B: %+v err=%v", concertsB, err)
+	}
+	if len(concertsB[0].Items) != 2 {
+		t.Fatalf("shared account B expected 2 items, got %d", len(concertsB[0].Items))
+	}
+	if concertsB[0].Items[0].ScoreID == nil || *concertsB[0].Items[0].ScoreID != s2 ||
+		concertsB[0].Items[1].ScoreID == nil || *concertsB[0].Items[1].ScoreID != s1 {
+		t.Errorf("shared account B got wrong item order: %+v", concertsB[0].Items)
 	}
 }

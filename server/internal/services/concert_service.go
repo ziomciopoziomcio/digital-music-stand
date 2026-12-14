@@ -25,6 +25,35 @@ func NewConcertService(db *gorm.DB) *ConcertService {
 	}
 }
 
+func normalizeOptionalScoreID(id *string) *string {
+	if id == nil || *id == "" {
+		return nil
+	}
+	v := *id
+	return &v
+}
+
+func (s *ConcertService) canUserEditConcert(userID uint, concert models.Concert) bool {
+	if concert.UserID != nil && *concert.UserID == userID {
+		return true
+	}
+	if concert.BandID != nil {
+		var band models.Band
+		if err := s.db.Where("id = ? AND manager_id = ?", *concert.BandID, userID).First(&band).Error; err == nil {
+			return true
+		}
+	}
+	var suc models.SharedUserConcert
+	if err := s.db.Where("concert_id = ? AND user_id = ? AND can_edit = ?", concert.ID, userID, true).First(&suc).Error; err == nil {
+		return true
+	}
+	var sbc models.SharedBandConcert
+	if err := s.db.Where("concert_id = ? AND can_edit = ? AND band_id IN (SELECT band_id FROM band_members WHERE user_id = ?)", concert.ID, true, userID).First(&sbc).Error; err == nil {
+		return true
+	}
+	return false
+}
+
 func (s *ConcertService) calculateConcertChecksum(concertID string) (string, error) {
 	var concert models.Concert
 	if err := s.db.First(&concert, "id = ?", concertID).Error; err != nil {
@@ -114,7 +143,7 @@ func (s *ConcertService) CreateConcert(ctx context.Context, req *concertpb.Creat
 				ID:          itemUUID,
 				ConcertID:   concert.ID,
 				SortOrder:   idx + 1,
-				ScoreID:     item.ScoreId,
+				ScoreID:     normalizeOptionalScoreID(item.ScoreId),
 				BreakMin:    breakMin,
 				CustomTitle: customTitle,
 			}
@@ -148,29 +177,7 @@ func (s *ConcertService) UpdateConcert(ctx context.Context, req *concertpb.Updat
 		return nil, fmt.Errorf("concert not found")
 	}
 
-	isOwner := concert.UserID != nil && *concert.UserID == userID
-	isBandManager := false
-	if concert.BandID != nil {
-		var band models.Band
-		if err := s.db.Where("id = ? AND manager_id = ?", *concert.BandID, userID).First(&band).Error; err == nil {
-			isBandManager = true
-		}
-	}
-
-	canEdit := false
-	if !isOwner && !isBandManager {
-		var suc models.SharedUserConcert
-		if err := s.db.Where("concert_id = ? AND user_id = ? AND can_edit = ?", concert.ID, userID, true).First(&suc).Error; err == nil {
-			canEdit = true
-		} else {
-			var sbc models.SharedBandConcert
-			if err := s.db.Where("concert_id = ? AND can_edit = ? AND band_id IN (SELECT band_id FROM band_members WHERE user_id = ?)", concert.ID, true, userID).First(&sbc).Error; err == nil {
-				canEdit = true
-			}
-		}
-	}
-
-	if !isOwner && !isBandManager && !canEdit {
+	if !s.canUserEditConcert(userID, concert) {
 		return nil, fmt.Errorf("permission denied: you cannot edit a concert owned by someone else")
 	}
 
@@ -188,7 +195,7 @@ func (s *ConcertService) UpdateConcert(ctx context.Context, req *concertpb.Updat
 		}
 
 		if len(req.GetItems()) > 0 {
-			if err := tx.Where("concert_id = ?", concert.ID).Delete(&models.ConcertItem{}).Error; err != nil {
+			if err := tx.Unscoped().Where("concert_id = ?", concert.ID).Delete(&models.ConcertItem{}).Error; err != nil {
 				return err
 			}
 
@@ -210,7 +217,7 @@ func (s *ConcertService) UpdateConcert(ctx context.Context, req *concertpb.Updat
 					ID:          itemUUID,
 					ConcertID:   concert.ID,
 					SortOrder:   idx + 1,
-					ScoreID:     item.ScoreId,
+					ScoreID:     normalizeOptionalScoreID(item.ScoreId),
 					BreakMin:    breakMin,
 					CustomTitle: customTitle,
 				}
@@ -570,9 +577,17 @@ func (s *ConcertService) RespondToConcertInvitation(ctx context.Context, req *co
 }
 
 func (s *ConcertService) AddConcertItem(ctx context.Context, req *concertpb.AddConcertItemRequest) (*concertpb.AddConcertItemResponse, error) {
-	_, err := auth.GetUserIDFromContext(ctx)
+	userID, err := auth.GetUserIDFromContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("unauthorized: %v", err)
+	}
+
+	var concert models.Concert
+	if err := s.db.Where("id = ?", req.GetConcertId()).First(&concert).Error; err != nil {
+		return nil, fmt.Errorf("concert not found")
+	}
+	if !s.canUserEditConcert(userID, concert) {
+		return nil, fmt.Errorf("permission denied: you cannot edit a concert owned by someone else")
 	}
 
 	var breakMin *int
@@ -590,7 +605,7 @@ func (s *ConcertService) AddConcertItem(ctx context.Context, req *concertpb.AddC
 		ID:          uuid.New().String(),
 		ConcertID:   req.GetConcertId(),
 		SortOrder:   int(req.GetOrder()),
-		ScoreID:     req.ScoreId,
+		ScoreID:     normalizeOptionalScoreID(req.ScoreId),
 		BreakMin:    breakMin,
 		CustomTitle: customTitle,
 	}

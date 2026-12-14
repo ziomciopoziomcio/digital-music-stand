@@ -30,3 +30,18 @@ func TestMobileHelpers_AddressAndTLS(t *testing.T) {
 		t.Errorf("expected insecure credentials, got %q", creds.Info().SecurityProtocol)
 	}
 }
+
+func TestMobileHelpers_JsonFloatToInt(t *testing.T) {
+	if v, ok := jsonFloatToInt(float64(3)); !ok || v != 3 {
+		t.Errorf("float64(3): got (%d, %v)", v, ok)
+	}
+	if v, ok := jsonFloatToInt(int(7)); !ok || v != 7 {
+		t.Errorf("int(7): got (%d, %v)", v, ok)
+	}
+	if v, ok := jsonFloatToInt(nil); ok || v != 0 {
+		t.Errorf("nil: expected (0, false), got (%d, %v)", v, ok)
+	}
+	if v, ok := jsonFloatToInt("bad"); ok || v != 0 {
+		t.Errorf("string: expected (0, false), got (%d, %v)", v, ok)
+	}
+}

@@ -43,12 +43,103 @@ func NewManager(uploadDir string) *Manager {
 
 func GetLocalIP() string {
 	conn, err := net.Dial("udp", "8.8.8.8:80")
-	if err != nil {
-		return "127.0.0.1"
+	if err == nil {
+		defer conn.Close()
+		if localAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && localAddr.IP != nil && !localAddr.IP.IsLoopback() {
+			return localAddr.IP.String()
+		}
 	}
-	defer conn.Close()
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
-	return localAddr.IP.String()
+
+	addrs := GetLocalIPv4Addresses()
+	for _, addr := range addrs {
+		if ip := net.ParseIP(addr); ip != nil && ip.IsPrivate() {
+			return addr
+		}
+	}
+	if len(addrs) > 0 {
+		return addrs[0]
+	}
+	return "127.0.0.1"
+}
+
+// GetLocalIPv4Addresses returns all active non-loopback IPv4 interface addresses.
+func GetLocalIPv4Addresses() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var result []string
+	seen := make(map[string]bool)
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() {
+				continue
+			}
+			s := ip4.String()
+			if !seen[s] {
+				seen[s] = true
+				result = append(result, s)
+			}
+		}
+	}
+	return result
+}
+
+// GetBroadcastAddresses returns directed subnet broadcast addresses for active IPv4
+// interfaces followed by the limited broadcast address 255.255.255.255.
+func GetBroadcastAddresses() []net.IP {
+	ifaces, err := net.Interfaces()
+	var result []net.IP
+	seen := make(map[string]bool)
+
+	if err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				ipNet, ok := addr.(*net.IPNet)
+				if !ok || ipNet.IP == nil {
+					continue
+				}
+				ip4 := ipNet.IP.To4()
+				if ip4 == nil || ip4.IsLoopback() || len(ipNet.Mask) != 4 {
+					continue
+				}
+				bcast := make(net.IP, 4)
+				for i := 0; i < 4; i++ {
+					bcast[i] = ip4[i] | ^ipNet.Mask[i]
+				}
+				key := bcast.String()
+				if !seen[key] {
+					seen[key] = true
+					result = append(result, bcast)
+				}
+			}
+		}
+	}
+
+	limited := net.IPv4bcast.To4()
+	if !seen[limited.String()] {
+		result = append(result, limited)
+	}
+	return result
 }
 
 func (m *Manager) Handler() (http.Handler, error) {

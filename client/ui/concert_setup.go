@@ -22,6 +22,45 @@ type setlistSetupItem struct {
 	CustomTitle string
 }
 
+func buildInitialSetupItems(editingConcert *localdb.Concert, availableScores []localdb.Score) []setlistSetupItem {
+	if editingConcert == nil {
+		return nil
+	}
+	scoresMap := make(map[string]localdb.Score, len(availableScores))
+	for _, s := range availableScores {
+		scoresMap[s.ID] = s
+	}
+
+	var setlist []setlistSetupItem
+	for _, item := range editingConcert.Items {
+		if item.ScoreID != nil && *item.ScoreID != "" {
+			sID := *item.ScoreID
+			title := "Unavailable Score"
+			if score, ok := scoresMap[sID]; ok {
+				title = score.DisplayTitle()
+			} else if item.ScoreName != nil && *item.ScoreName != "" {
+				title = *item.ScoreName
+			}
+			setlist = append(setlist, setlistSetupItem{
+				ScoreID: &sID,
+				Title:   title,
+			})
+		} else if item.BreakMin != nil {
+			bm := *item.BreakMin
+			t := "Break"
+			if item.CustomTitle != "" {
+				t = item.CustomTitle
+			}
+			setlist = append(setlist, setlistSetupItem{
+				BreakMin:    &bm,
+				Title:       fmt.Sprintf("%s (%d min)", t, bm),
+				CustomTitle: item.CustomTitle,
+			})
+		}
+	}
+	return setlist
+}
+
 func BuildConcertSetup(w fyne.Window, db *localdb.DBManager, editingConcert *localdb.Concert, onSave func(id, name, location, startTime string, setlist []localdb.SetlistItem) error, goBack func()) *fyne.Container {
 	contentWrapper := container.NewMax()
 	var setlist []setlistSetupItem
@@ -47,33 +86,7 @@ func BuildConcertSetup(w fyne.Window, db *localdb.DBManager, editingConcert *loc
 		nameEntry.SetText(editingConcert.Name)
 		locEntry.SetText(editingConcert.Location)
 		dateEntry.SetText(editingConcert.StartTime)
-
-		scoresMap := make(map[string]localdb.Score)
-		for _, s := range availableScores {
-			scoresMap[s.ID] = s
-		}
-		for _, item := range editingConcert.Items {
-			if item.ScoreID != nil {
-				if score, ok := scoresMap[*item.ScoreID]; ok {
-					sID := score.ID
-					setlist = append(setlist, setlistSetupItem{
-						ScoreID: &sID,
-						Title:   score.DisplayTitle(),
-					})
-				}
-			} else if item.BreakMin != nil {
-				bm := *item.BreakMin
-				t := "Break"
-				if item.CustomTitle != "" {
-					t = item.CustomTitle
-				}
-				setlist = append(setlist, setlistSetupItem{
-					BreakMin:    &bm,
-					Title:       fmt.Sprintf("%s (%d min)", t, bm),
-					CustomTitle: item.CustomTitle,
-				})
-			}
-		}
+		setlist = buildInitialSetupItems(editingConcert, availableScores)
 	}
 
 	form := widget.NewForm(
@@ -155,20 +168,22 @@ func BuildConcertSetup(w fyne.Window, db *localdb.DBManager, editingConcert *loc
 				delBtn := buttons.Objects[2].(*TouchButton)
 
 				upBtn.OnTapped = func() {
-					if i > 0 {
+					if int(i) > 0 && int(i) < len(setlist) {
 						setlist[i], setlist[i-1] = setlist[i-1], setlist[i]
 						rightList.Refresh()
 					}
 				}
 				downBtn.OnTapped = func() {
-					if int(i) < len(setlist)-1 {
+					if int(i) >= 0 && int(i) < len(setlist)-1 {
 						setlist[i], setlist[i+1] = setlist[i+1], setlist[i]
 						rightList.Refresh()
 					}
 				}
 				delBtn.OnTapped = func() {
-					setlist = append(setlist[:i], setlist[i+1:]...)
-					rightList.Refresh()
+					if int(i) >= 0 && int(i) < len(setlist) {
+						setlist = append(setlist[:i], setlist[i+1:]...)
+						rightList.Refresh()
+					}
 				}
 			}
 		},

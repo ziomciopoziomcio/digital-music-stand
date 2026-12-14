@@ -70,6 +70,19 @@ func getTransportCredentials(useTLS bool) credentials.TransportCredentials {
 	return insecure.NewCredentials()
 }
 
+func jsonFloatToInt(v interface{}) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
 func main() {
 	myApp := app.NewWithID("com.digitalmusicstand.mobile")
 	myWindow := myApp.NewWindow("DMS Remote")
@@ -461,6 +474,7 @@ func main() {
 					icon.SetResource(theme.DocumentIcon())
 					label.TextStyle = fyne.TextStyle{}
 				}
+				icon.Refresh()
 				label.Refresh()
 			},
 		)
@@ -485,8 +499,8 @@ func main() {
 				activeConcertID = cid
 			}
 			name, _ := state["concert_name"].(string)
-			page := int(state["current_page"].(float64))
-			total := int(state["total_pages"].(float64))
+			page, _ := jsonFloatToInt(state["current_page"])
+			total, _ := jsonFloatToInt(state["total_pages"])
 			isLocked, _ := state["is_locked"].(bool)
 			timerSec, _ := state["timer_seconds"].(float64)
 
@@ -496,11 +510,16 @@ func main() {
 			var newList []string
 			if rawList, ok := state["setlist"].([]interface{}); ok {
 				for _, v := range rawList {
-					newList = append(newList, v.(string))
+					if s, ok := v.(string); ok {
+						newList = append(newList, s)
+					}
 				}
 			}
 
-			newIdx := int(state["current_item_idx"].(float64))
+			newIdx, hasIdx := jsonFloatToInt(state["current_item_idx"])
+			if !hasIdx {
+				newIdx = -1
+			}
 
 			setlistChanged := false
 			if len(newList) != len(setlistTitles) {
