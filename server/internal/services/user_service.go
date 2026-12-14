@@ -20,11 +20,14 @@ import (
 	"gorm.io/gorm"
 )
 
+type ObjectRemover func(ctx context.Context, objectName string) error
+
 type UserService struct {
 	userpb.UnimplementedUserServiceServer
 	db            *gorm.DB
 	jwtSecret     []byte
 	tokenDuration time.Duration
+	removeObject  ObjectRemover
 }
 
 func NewUserService(db *gorm.DB, secret string, durationHours int) *UserService {
@@ -33,6 +36,11 @@ func NewUserService(db *gorm.DB, secret string, durationHours int) *UserService 
 		jwtSecret:     []byte(secret),
 		tokenDuration: time.Duration(durationHours) * time.Hour,
 	}
+}
+
+func (s *UserService) WithObjectRemover(fn ObjectRemover) *UserService {
+	s.removeObject = fn
+	return s
 }
 
 func (s *UserService) generateTokens(userID uint, role string) (string, string, error) {
@@ -296,4 +304,151 @@ func (s *UserService) RefreshToken(ctx context.Context, req *userpb.RefreshToken
 		Token:        newAccess,
 		RefreshToken: newRefresh,
 	}, nil
+}
+
+func (s *UserService) DeleteAccount(ctx context.Context, req *userpb.DeleteAccountRequest) (*userpb.DeleteAccountResponse, error) {
+	userID, err := auth.GetUserIDFromContext(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Unauthenticated, "unauthorized")
+	}
+
+	if req.GetPassword() == "" {
+		return nil, status.Errorf(codes.InvalidArgument, "password is required")
+	}
+
+	var user models.User
+	if err := s.db.First(&user, userID).Error; err != nil {
+		return nil, status.Errorf(codes.NotFound, "user not found")
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.GetPassword())); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid password")
+	}
+
+	var scoreObjectNames []string
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var ownedScores []models.Score
+		if err := tx.Unscoped().Where("owner_id = ?", userID).Find(&ownedScores).Error; err != nil {
+			return err
+		}
+		ownedScoreIDs := make([]string, 0, len(ownedScores))
+		for _, sc := range ownedScores {
+			ownedScoreIDs = append(ownedScoreIDs, sc.ID)
+			if sc.FilePath != "" {
+				scoreObjectNames = append(scoreObjectNames, sc.FilePath)
+			}
+		}
+
+		var managedBands []models.Band
+		if err := tx.Unscoped().Where("manager_id = ?", userID).Find(&managedBands).Error; err != nil {
+			return err
+		}
+		managedBandIDs := make([]uint, 0, len(managedBands))
+		for _, b := range managedBands {
+			managedBandIDs = append(managedBandIDs, b.ID)
+		}
+
+		var ownedConcerts []models.Concert
+		concertQuery := tx.Unscoped().Model(&models.Concert{})
+		if len(managedBandIDs) > 0 {
+			concertQuery = concertQuery.Where("user_id = ? OR band_id IN ?", userID, managedBandIDs)
+		} else {
+			concertQuery = concertQuery.Where("user_id = ?", userID)
+		}
+		if err := concertQuery.Find(&ownedConcerts).Error; err != nil {
+			return err
+		}
+		ownedConcertIDs := make([]string, 0, len(ownedConcerts))
+		for _, c := range ownedConcerts {
+			ownedConcertIDs = append(ownedConcertIDs, c.ID)
+		}
+
+		if len(ownedConcertIDs) > 0 {
+			if err := tx.Unscoped().Where("concert_id IN ?", ownedConcertIDs).Delete(&models.ShareConcertInvitation{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("concert_id IN ?", ownedConcertIDs).Delete(&models.SharedUserConcert{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("concert_id IN ?", ownedConcertIDs).Delete(&models.SharedBandConcert{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("concert_id IN ?", ownedConcertIDs).Delete(&models.ConcertItem{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("id IN ?", ownedConcertIDs).Delete(&models.Concert{}).Error; err != nil {
+				return err
+			}
+		}
+
+		if len(ownedScoreIDs) > 0 {
+			if err := tx.Unscoped().Where("score_id IN ?", ownedScoreIDs).Delete(&models.ConcertItem{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("score_id IN ?", ownedScoreIDs).Delete(&models.ShareScoreInvitation{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("score_id IN ?", ownedScoreIDs).Delete(&models.SharedUserScore{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("score_id IN ?", ownedScoreIDs).Delete(&models.SharedBandScore{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("id IN ?", ownedScoreIDs).Delete(&models.Score{}).Error; err != nil {
+				return err
+			}
+		}
+
+		if len(managedBandIDs) > 0 {
+			if err := tx.Unscoped().Where("band_id IN ?", managedBandIDs).Delete(&models.SharedBandScore{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("band_id IN ?", managedBandIDs).Delete(&models.SharedBandConcert{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("band_id IN ?", managedBandIDs).Delete(&models.BandInvitation{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("band_id IN ?", managedBandIDs).Delete(&models.BandMember{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("id IN ?", managedBandIDs).Delete(&models.Band{}).Error; err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Unscoped().Where("user_id = ?", userID).Delete(&models.BandMember{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("user_id = ?", userID).Delete(&models.SharedUserScore{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("user_id = ?", userID).Delete(&models.SharedUserConcert{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("invitee_email = ?", user.Email).Delete(&models.BandInvitation{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("invitee_email = ?", user.Email).Delete(&models.ShareScoreInvitation{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("invitee_email = ?", user.Email).Delete(&models.ShareConcertInvitation{}).Error; err != nil {
+			return err
+		}
+
+		return tx.Unscoped().Delete(&models.User{}, userID).Error
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to delete account")
+	}
+
+	if s.removeObject != nil {
+		for _, objName := range scoreObjectNames {
+			if err := s.removeObject(ctx, objName); err != nil {
+				log.Printf("Warning: failed to remove object %s for deleted user %d: %v", objName, userID, err)
+			}
+		}
+	}
+
+	return &userpb.DeleteAccountResponse{Message: "Account deleted successfully"}, nil
 }

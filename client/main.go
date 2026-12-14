@@ -656,6 +656,21 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 				_, err = userClient.ChangePassword(sessionCtx, &userpb.ChangePasswordRequest{OldPassword: oldPassword, NewPassword: newPassword})
 				return err
 			},
+			func(password string) error {
+				token := myApp.Preferences().String(prefToken)
+				server := myApp.Preferences().String(prefServer)
+				if token == "" || server == "" {
+					return fmt.Errorf("not logged in")
+				}
+				conn, err := network.NewGRPCClient(server, token)
+				if err != nil {
+					return err
+				}
+				defer conn.Close()
+				userClient := userpb.NewUserServiceClient(conn)
+				_, err = userClient.DeleteAccount(sessionCtx, &userpb.DeleteAccountRequest{Password: password})
+				return err
+			},
 			func(bandID uint32) ([]ui.MemberInfo, error) {
 				token := myApp.Preferences().String(prefToken)
 				server := myApp.Preferences().String(prefServer)
