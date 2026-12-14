@@ -9,6 +9,34 @@ import (
 	"github.com/ziomciopoziomcio/digital-music-stand/contracts/gen/concertpb"
 )
 
+func buildProtoConcertItems(items []localdb.ConcertItem) []*concertpb.ConcertItem {
+	protoItems := make([]*concertpb.ConcertItem, 0, len(items))
+	for idx, item := range items {
+		order := item.SortOrder
+		if order <= 0 {
+			order = idx + 1
+		}
+		pbItem := &concertpb.ConcertItem{
+			Id:    item.ID,
+			Order: uint32(order),
+		}
+		if item.ScoreID != nil && *item.ScoreID != "" {
+			sid := *item.ScoreID
+			pbItem.ScoreId = &sid
+		}
+		if item.BreakMin != nil {
+			bm := uint32(*item.BreakMin)
+			pbItem.BreakMin = &bm
+		}
+		if item.CustomTitle != "" {
+			ct := item.CustomTitle
+			pbItem.CustomTitle = &ct
+		}
+		protoItems = append(protoItems, pbItem)
+	}
+	return protoItems
+}
+
 func SynchronizeConcerts(ctx context.Context, concertClient concertpb.ConcertServiceClient, dbMgr *localdb.DBManager) error {
 	deletedIDs, err := dbMgr.GetDeletedConcertIDs()
 	if err == nil {
@@ -42,6 +70,7 @@ func SynchronizeConcerts(ctx context.Context, concertClient concertpb.ConcertSer
 
 	for _, lc := range localConcerts {
 		if lc.Checksum == "" {
+			protoItems := buildProtoConcertItems(lc.Items)
 			if _, existsOnServer := remoteMap[lc.ID]; existsOnServer {
 				log.Printf("Updating remote concert %s (%s)...", lc.Name, lc.ID)
 				_, err := concertClient.UpdateConcert(ctx, &concertpb.UpdateConcertRequest{
@@ -49,26 +78,11 @@ func SynchronizeConcerts(ctx context.Context, concertClient concertpb.ConcertSer
 					Name:      lc.Name,
 					Location:  &lc.Location,
 					StartTime: &lc.StartTime,
+					Items:     protoItems,
 				})
 				if err != nil {
 					log.Printf("Failed to update concert %s on server: %v", lc.Name, err)
 					continue
-				}
-				for _, item := range lc.Items {
-					req := &concertpb.AddConcertItemRequest{
-						ConcertId: lc.ID,
-						Order:     uint32(item.SortOrder),
-					}
-					if item.ScoreID != nil {
-						req.ScoreId = item.ScoreID
-					} else if item.BreakMin != nil {
-						breakMin := uint32(*item.BreakMin)
-						req.BreakMin = &breakMin
-					}
-					_, err = concertClient.AddConcertItem(ctx, req)
-					if err != nil {
-						log.Printf("Failed to add item to remote concert: %v", err)
-					}
 				}
 			} else {
 				log.Printf("Pushing new concert %s (%s) to cloud...", lc.Name, lc.ID)
@@ -77,26 +91,11 @@ func SynchronizeConcerts(ctx context.Context, concertClient concertpb.ConcertSer
 					Name:      lc.Name,
 					Location:  &lc.Location,
 					StartTime: &lc.StartTime,
+					Items:     protoItems,
 				})
 				if err != nil {
 					log.Printf("Failed to push concert %s to cloud: %v", lc.Name, err)
 					continue
-				}
-				for _, item := range lc.Items {
-					req := &concertpb.AddConcertItemRequest{
-						ConcertId: lc.ID,
-						Order:     uint32(item.SortOrder),
-					}
-					if item.ScoreID != nil {
-						req.ScoreId = item.ScoreID
-					} else if item.BreakMin != nil {
-						breakMin := uint32(*item.BreakMin)
-						req.BreakMin = &breakMin
-					}
-					_, err = concertClient.AddConcertItem(ctx, req)
-					if err != nil {
-						log.Printf("Failed to add item to remote concert: %v", err)
-					}
 				}
 			}
 			pushedConcerts[lc.ID] = true
@@ -106,6 +105,11 @@ func SynchronizeConcerts(ctx context.Context, concertClient concertpb.ConcertSer
 	remoteResp, err = concertClient.ListMyConcerts(ctx, &concertpb.ListMyConcertsRequest{})
 	if err != nil {
 		return fmt.Errorf("failed to list remote concerts after push: %w", err)
+	}
+
+	remoteMap = make(map[string]*concertpb.Concert)
+	for _, rc := range remoteResp.GetConcerts() {
+		remoteMap[rc.Id] = rc
 	}
 
 	localConcertsMap := make(map[string]localdb.Concert)
@@ -128,7 +132,8 @@ func SynchronizeConcerts(ctx context.Context, concertClient concertpb.ConcertSer
 			for _, item := range remoteConcert.GetItems() {
 				var scoreID *string
 				if item.ScoreId != nil && *item.ScoreId != "" {
-					scoreID = item.ScoreId
+					sid := *item.ScoreId
+					scoreID = &sid
 				}
 				var breakMin *int
 				if item.BreakMin != nil {
@@ -136,10 +141,11 @@ func SynchronizeConcerts(ctx context.Context, concertClient concertpb.ConcertSer
 					breakMin = &val
 				}
 				remoteItems = append(remoteItems, localdb.ConcertItem{
-					ID:        item.Id,
-					SortOrder: int(item.Order),
-					ScoreID:   scoreID,
-					BreakMin:  breakMin,
+					ID:          item.Id,
+					SortOrder:   int(item.Order),
+					ScoreID:     scoreID,
+					BreakMin:    breakMin,
+					CustomTitle: item.GetCustomTitle(),
 				})
 			}
 
