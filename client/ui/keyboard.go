@@ -193,8 +193,12 @@ func ShowKeyboard(target *widget.Entry) {
 
 func HideKeyboard() {
 	if currentKbPopUp != nil {
+		c := currentKbPopUp.Canvas
 		currentKbPopUp.Hide()
 		currentKbPopUp = nil
+		if c != nil {
+			c.Unfocus()
+		}
 	}
 }
 

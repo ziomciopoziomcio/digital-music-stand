@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 )
@@ -223,5 +224,51 @@ func TestTouchButton_KeyboardInteractionFunctional(t *testing.T) {
 	btn.TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
 	if activationCount != 3 {
 		t.Errorf("disabled button must not activate on key events, got count %d", activationCount)
+	}
+}
+
+// Scenario 8: Tapping a new control on canvas while another button is focused must
+// activate only the tapped control and never re-trigger the previously focused button.
+func TestTouchButton_CanvasTapMovesFromFocusedBackToTargetDirectly(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	backCount := 0
+	targetCount := 0
+	backBtn := NewTouchButton("Back", func() {
+		backCount++
+	})
+	targetBtn := NewTouchButton("Open", func() {
+		targetCount++
+	})
+
+	row := container.NewHBox(backBtn, targetBtn)
+	w := test.NewWindow(row)
+	defer w.Close()
+	w.Resize(fyne.NewSize(400, 100))
+
+	backCenter := backBtn.Position().Add(fyne.NewPos(backBtn.Size().Width/2, backBtn.Size().Height/2))
+	targetCenter := targetBtn.Position().Add(fyne.NewPos(targetBtn.Size().Width/2, targetBtn.Size().Height/2))
+
+	test.TapCanvas(w.Canvas(), backCenter)
+	if backCount != 1 || targetCount != 0 {
+		t.Fatalf("after tapping Back: got backCount=%d targetCount=%d, want 1 and 0", backCount, targetCount)
+	}
+
+	// Simulate Back button holding keyboard focus before tapping another control.
+	w.Canvas().Focus(backBtn)
+	if w.Canvas().Focused() != backBtn {
+		t.Fatalf("expected Back button to hold focus, got %T", w.Canvas().Focused())
+	}
+
+	test.TapCanvas(w.Canvas(), targetCenter)
+	if backCount != 1 {
+		t.Fatalf("tapping Open re-triggered previously focused Back button (backCount=%d)", backCount)
+	}
+	if targetCount != 1 {
+		t.Fatalf("expected Open button to activate on first tap, got targetCount=%d", targetCount)
+	}
+	if w.Canvas().Focused() == backBtn {
+		t.Fatalf("expected Back button to lose focus after tapping Open")
 	}
 }
