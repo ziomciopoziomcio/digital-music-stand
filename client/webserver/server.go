@@ -8,10 +8,12 @@ import (
 	"io"
 	"io/fs"
 	"math/big"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -27,11 +29,18 @@ const (
 )
 
 type Manager struct {
-	mu         sync.Mutex
-	CurrentPIN string
-	Status     State
-	UploadDir  string
-	server     *http.Server
+	mu             sync.Mutex
+	CurrentPIN     string
+	Status         State
+	UploadDir      string
+	server         *http.Server
+	onFileUploaded func(title, savedPath string)
+}
+
+func (m *Manager) SetOnFileUploaded(fn func(title, savedPath string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onFileUploaded = fn
 }
 
 func NewManager(uploadDir string) *Manager {
@@ -229,6 +238,7 @@ func (m *Manager) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	status := m.Status
+	onUploaded := m.onFileUploaded
 	m.mu.Unlock()
 
 	if status != StateConnected {
@@ -236,27 +246,78 @@ func (m *Manager) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.ParseMultipartForm(10 << 20)
+	if err := r.ParseMultipartForm(100 << 20); err != nil {
+		http.Error(w, "Error parsing multipart form", http.StatusBadRequest)
+		return
+	}
 
-	file, handler, err := r.FormFile("pdf_file")
-	if err != nil {
+	var fileHeaders []*multipart.FileHeader
+	if r.MultipartForm != nil {
+		fileHeaders = append(fileHeaders, r.MultipartForm.File["pdf_file"]...)
+		fileHeaders = append(fileHeaders, r.MultipartForm.File["pdf_files"]...)
+	}
+	if len(fileHeaders) == 0 {
 		http.Error(w, "Error retrieving the file", http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
 
-	dstPath := filepath.Join(m.UploadDir, handler.Filename)
-	dst, err := os.Create(dstPath)
-	if err != nil {
-		http.Error(w, "Error saving file", http.StatusInternalServerError)
+	var uploaded []string
+	var failed []string
+
+	for _, fh := range fileHeaders {
+		safeName := filepath.Base(strings.TrimSpace(fh.Filename))
+		if safeName == "" || safeName == "." || strings.ToLower(filepath.Ext(safeName)) != ".pdf" {
+			failed = append(failed, fh.Filename)
+			continue
+		}
+
+		src, err := fh.Open()
+		if err != nil {
+			failed = append(failed, fh.Filename)
+			continue
+		}
+
+		dstPath := filepath.Join(m.UploadDir, safeName)
+		dst, err := os.Create(dstPath)
+		if err != nil {
+			_ = src.Close()
+			failed = append(failed, safeName)
+			continue
+		}
+
+		_, copyErr := io.Copy(dst, src)
+		_ = src.Close()
+		closeErr := dst.Close()
+		if copyErr != nil || closeErr != nil {
+			_ = os.Remove(dstPath)
+			failed = append(failed, safeName)
+			continue
+		}
+
+		uploaded = append(uploaded, safeName)
+		if onUploaded != nil {
+			title := strings.TrimSuffix(safeName, filepath.Ext(safeName))
+			onUploaded(title, dstPath)
+		}
+	}
+
+	if len(uploaded) == 0 {
+		http.Error(w, "No valid PDF files uploaded", http.StatusBadRequest)
 		return
 	}
-	defer dst.Close()
 
-	io.Copy(dst, file)
+	msg := "File uploaded successfully"
+	if len(uploaded) > 1 {
+		msg = fmt.Sprintf("%d files uploaded successfully", len(uploaded))
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"message": "File uploaded successfully"})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"message":  msg,
+		"uploaded": uploaded,
+		"count":    len(uploaded),
+		"failed":   failed,
+	})
 }
 
 func (m *Manager) GetStatus() State {

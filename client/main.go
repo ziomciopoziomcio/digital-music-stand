@@ -102,6 +102,7 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 	if err != nil {
 		panic(err)
 	}
+	dbMgr.SetScoresDir(scoresPath)
 
 	wsMgr := webserver.NewManager(scoresPath)
 	wsMgr.Start(8088)
@@ -271,6 +272,15 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 			}()
 		}
 	}
+
+	wsMgr.SetOnFileUploaded(func(title, savedPath string) {
+		if _, err := dbMgr.AddScore(title, savedPath); err != nil {
+			log.Printf("Failed to import uploaded score %q: %v", title, err)
+			return
+		}
+		_ = os.Remove(savedPath)
+		forceSync()
+	})
 
 	startBackgroundSyncLoop := func(server string) {
 		go func() {

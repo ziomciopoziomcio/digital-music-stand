@@ -73,7 +73,19 @@ type Notification struct {
 }
 
 type DBManager struct {
-	db *sql.DB
+	db        *sql.DB
+	scoresDir string
+}
+
+func (m *DBManager) SetScoresDir(dir string) {
+	m.scoresDir = dir
+}
+
+func (m *DBManager) resolvedScoresDir() string {
+	if m.scoresDir != "" {
+		return m.scoresDir
+	}
+	return "./scores"
 }
 
 func NewDBManager(dbPath string) (*DBManager, error) {
@@ -163,7 +175,8 @@ func (m *DBManager) GetScores() ([]Score, error) {
 }
 
 func (m *DBManager) AddScore(title, originalFilePath string) (string, error) {
-	if err := os.MkdirAll("./scores", 0755); err != nil {
+	scoresDir := m.resolvedScoresDir()
+	if err := os.MkdirAll(scoresDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create scores directory: %w", err)
 	}
 
@@ -173,7 +186,7 @@ func (m *DBManager) AddScore(title, originalFilePath string) (string, error) {
 		ext = ".pdf"
 	}
 
-	destPath := filepath.Join("./scores", newID+ext)
+	destPath := filepath.Join(scoresDir, newID+ext)
 	absPath, err := filepath.Abs(destPath)
 	if err != nil {
 		absPath = destPath

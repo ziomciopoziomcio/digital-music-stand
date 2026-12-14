@@ -170,3 +170,110 @@ func TestWebserver_StartAndStop(t *testing.T) {
 		t.Fatalf("Stop() failed: %v", err)
 	}
 }
+
+func TestWebserver_BatchPDFUploadAndCallback(t *testing.T) {
+	uploadDir := t.TempDir()
+	mgr := webserver.NewManager(uploadDir)
+
+	var callbackTitles []string
+	mgr.SetOnFileUploaded(func(title, savedPath string) {
+		callbackTitles = append(callbackTitles, title)
+	})
+
+	handler, err := mgr.Handler()
+	if err != nil {
+		t.Fatalf("Handler: %v", err)
+	}
+
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	respPin, err := http.Get(srv.URL + "/api/request_pin")
+	if err != nil {
+		t.Fatalf("GET /api/request_pin: %v", err)
+	}
+	var pinBody map[string]string
+	_ = json.NewDecoder(respPin.Body).Decode(&pinBody)
+	respPin.Body.Close()
+
+	if !mgr.ConfirmPIN(pinBody["pin"]) {
+		t.Fatalf("ConfirmPIN failed")
+	}
+
+	postBatch := func(files map[string][]byte) *http.Response {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		for name, data := range files {
+			fw, err := mw.CreateFormFile("pdf_file", name)
+			if err != nil {
+				t.Fatalf("CreateFormFile %s: %v", name, err)
+			}
+			_, _ = fw.Write(data)
+		}
+		_ = mw.Close()
+
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/upload", &body)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/upload: %v", err)
+		}
+		return resp
+	}
+
+	p1 := []byte("%PDF-1.4\n%piece1\n%%EOF\n")
+	p2 := []byte("%PDF-1.4\n%piece2\n%%EOF\n")
+	resp := postBatch(map[string][]byte{
+		"piece1.pdf": p1,
+		"piece2.pdf": p2,
+		"notes.txt":  []byte("not a pdf"),
+	})
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for batch upload, got %d", resp.StatusCode)
+	}
+
+	var result struct {
+		Message  string   `json:"message"`
+		Uploaded []string `json:"uploaded"`
+		Count    int      `json:"count"`
+		Failed   []string `json:"failed"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+
+	if result.Count != 2 || len(result.Uploaded) != 2 {
+		t.Fatalf("expected 2 uploaded PDFs, got count=%d uploaded=%v", result.Count, result.Uploaded)
+	}
+	if len(result.Failed) != 1 || result.Failed[0] != "notes.txt" {
+		t.Errorf("expected failed=[notes.txt], got %v", result.Failed)
+	}
+	if len(callbackTitles) != 2 {
+		t.Errorf("expected 2 OnFileUploaded callbacks, got %v", callbackTitles)
+	}
+
+	for name, want := range map[string][]byte{"piece1.pdf": p1, "piece2.pdf": p2} {
+		got, err := os.ReadFile(filepath.Join(uploadDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s content mismatch", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(uploadDir, "notes.txt")); !os.IsNotExist(err) {
+		t.Errorf("expected non-PDF notes.txt not to be written")
+	}
+
+	// Only invalid file must return 400 Bad Request
+	badResp := postBatch(map[string][]byte{"readme.txt": []byte("text")})
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 when no valid PDF uploaded, got %d", badResp.StatusCode)
+	}
+}

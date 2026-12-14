@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"image/color"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -458,6 +460,13 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 		})
 		addBtn.Importance = widget.HighImportance
 
+		batchAddBtn := NewTouchButtonWithIcon("Batch Import", theme.FolderOpenIcon(), func() {
+			showBatchImportDialog(w, db, func() {
+				onScoresChanged()
+				updateGrid()
+			})
+		})
+
 		editToggleBtn := NewTouchButtonWithIcon("Manage", theme.SettingsIcon(), func() {
 			editMode = !editMode
 			showLibrary()
@@ -468,7 +477,7 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 			editToggleBtn.Importance = widget.HighImportance
 		}
 
-		topControls := container.NewHBox(addBtn, editToggleBtn)
+		topControls := container.NewHBox(addBtn, batchAddBtn, editToggleBtn)
 		backToDashBtn := NewTouchButtonWithIcon("Dashboard", theme.HomeIcon(), goBack)
 		backToDashBtn.Importance = widget.WarningImportance
 
@@ -482,4 +491,223 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 
 	showLibrary()
 	return contentWrapper
+}
+
+func scanPDFsInDir(dirPath string) ([]string, error) {
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	var pdfs []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.EqualFold(filepath.Ext(entry.Name()), ".pdf") {
+			pdfs = append(pdfs, filepath.Join(dirPath, entry.Name()))
+		}
+	}
+	sort.Strings(pdfs)
+	return pdfs, nil
+}
+
+func importPDFBatch(db *localdb.DBManager, paths []string) (int, []string) {
+	seen := make(map[string]bool, len(paths))
+	imported := 0
+	var failed []string
+	for _, p := range paths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		base := filepath.Base(p)
+		title := strings.TrimSuffix(base, filepath.Ext(base))
+		if _, err := db.AddScore(title, p); err != nil {
+			failed = append(failed, base)
+			continue
+		}
+		imported++
+	}
+	return imported, failed
+}
+
+type queuedPDFItem struct {
+	path     string
+	selected bool
+}
+
+func showBatchImportDialog(w fyne.Window, db *localdb.DBManager, onImported func()) {
+	var queue []*queuedPDFItem
+	seen := make(map[string]bool)
+
+	listContainer := container.NewVBox()
+	countLabel := widget.NewLabel("No PDF files queued yet.")
+
+	var d dialog.Dialog
+	var importBtn *TouchButton
+
+	refreshList := func() {
+		listContainer.Objects = nil
+		selectedCount := 0
+		for _, item := range queue {
+			it := item
+			if it.selected {
+				selectedCount++
+			}
+			chk := widget.NewCheck(filepath.Base(it.path), func(checked bool) {
+				it.selected = checked
+				sel := 0
+				for _, q := range queue {
+					if q.selected {
+						sel++
+					}
+				}
+				if importBtn != nil {
+					importBtn.SetText(fmt.Sprintf("Import Selected (%d)", sel))
+					if sel == 0 {
+						importBtn.Disable()
+					} else {
+						importBtn.Enable()
+					}
+				}
+			})
+			chk.SetChecked(it.selected)
+			listContainer.Add(chk)
+		}
+		if len(queue) == 0 {
+			countLabel.SetText("No PDF files queued yet.")
+		} else {
+			countLabel.SetText(fmt.Sprintf("%d file(s) queued", len(queue)))
+		}
+		if importBtn != nil {
+			importBtn.SetText(fmt.Sprintf("Import Selected (%d)", selectedCount))
+			if selectedCount == 0 {
+				importBtn.Disable()
+			} else {
+				importBtn.Enable()
+			}
+		}
+		listContainer.Refresh()
+	}
+
+	enqueuePaths := func(paths []string) int {
+		added := 0
+		for _, p := range paths {
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			queue = append(queue, &queuedPDFItem{path: p, selected: true})
+			added++
+		}
+		refreshList()
+		return added
+	}
+
+	addFileBtn := NewTouchButtonWithIcon("Add PDF File", theme.ContentAddIcon(), func() {
+		fileDialog := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+			if err != nil || reader == nil {
+				return
+			}
+			defer reader.Close()
+			enqueuePaths([]string{reader.URI().Path()})
+		}, w)
+		fileDialog.SetFilter(storage.NewExtensionFileFilter([]string{".pdf"}))
+		fileDialog.Show()
+	})
+
+	scanFolderBtn := NewTouchButtonWithIcon("Scan Folder", theme.FolderOpenIcon(), func() {
+		folderDialog := dialog.NewFolderOpen(func(list fyne.ListableURI, err error) {
+			if err != nil {
+				dialog.ShowError(err, w)
+				return
+			}
+			if list == nil {
+				return
+			}
+			pdfs, scanErr := scanPDFsInDir(list.Path())
+			if scanErr != nil {
+				dialog.ShowError(scanErr, w)
+				return
+			}
+			if len(pdfs) == 0 {
+				dialog.ShowInformation("No PDFs Found", "No PDF files found in the selected folder.", w)
+				return
+			}
+			enqueuePaths(pdfs)
+		}, w)
+		folderDialog.Show()
+	})
+
+	selectAllBtn := NewTouchButton("Select All", func() {
+		for _, item := range queue {
+			item.selected = true
+		}
+		refreshList()
+	})
+
+	clearBtn := NewTouchButton("Clear", func() {
+		queue = nil
+		seen = make(map[string]bool)
+		refreshList()
+	})
+
+	importBtn = NewTouchButtonWithIcon("Import Selected (0)", theme.ConfirmIcon(), func() {
+		var selectedPaths []string
+		for _, item := range queue {
+			if item.selected {
+				selectedPaths = append(selectedPaths, item.path)
+			}
+		}
+		if len(selectedPaths) == 0 {
+			return
+		}
+		imported, failed := importPDFBatch(db, selectedPaths)
+		if d != nil {
+			d.Hide()
+		}
+		if onImported != nil && imported > 0 {
+			onImported()
+		}
+		if len(failed) > 0 {
+			dialog.ShowInformation("Batch Import Complete", fmt.Sprintf("Imported %d of %d score(s).\nFailed: %s", imported, len(selectedPaths), strings.Join(failed, ", ")), w)
+		} else {
+			dialog.ShowInformation("Batch Import Complete", fmt.Sprintf("Imported %d score(s) successfully.", imported), w)
+		}
+	})
+	importBtn.Importance = widget.HighImportance
+	importBtn.Disable()
+
+	cancelBtn := NewTouchButtonWithIcon("Cancel", theme.CancelIcon(), func() {
+		if d != nil {
+			d.Hide()
+		}
+	})
+
+	pickRow := container.NewHBox(addFileBtn, scanFolderBtn, layout.NewSpacer(), selectAllBtn, clearBtn)
+	scroll := container.NewVScroll(listContainer)
+	scroll.SetMinSize(fyne.NewSize(460, 210))
+
+	actionRow := container.NewHBox(layout.NewSpacer(), cancelBtn, importBtn)
+	content := container.NewVBox(
+		countLabel,
+		pickRow,
+		widget.NewSeparator(),
+		scroll,
+		widget.NewSeparator(),
+		actionRow,
+	)
+
+	d = dialog.NewCustomWithoutButtons("Batch Import Scores", container.NewPadded(content), w)
+	winSize := w.Canvas().Size()
+	targetWidth := float32(520)
+	targetHeight := float32(420)
+	if winSize.Width > 0 && winSize.Width < targetWidth {
+		targetWidth = winSize.Width * 0.95
+	}
+	if winSize.Height > 0 && winSize.Height < targetHeight {
+		targetHeight = winSize.Height * 0.95
+	}
+	d.Resize(fyne.NewSize(targetWidth, targetHeight))
+	d.Show()
 }
