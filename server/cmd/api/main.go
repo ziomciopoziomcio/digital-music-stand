@@ -135,7 +135,10 @@ func main() {
 		grpc.StreamInterceptor(auth.NewStreamAuthInterceptor(jwtSecret, db)),
 	)
 
-	userpb.RegisterUserServiceServer(grpcServer, services.NewUserService(db, jwtSecret, jwtExpHours))
+	userSvc := services.NewUserService(db, jwtSecret, jwtExpHours).WithObjectRemover(func(ctx context.Context, objectName string) error {
+		return minioClient.RemoveObject(ctx, minioBucket, objectName, minio.RemoveObjectOptions{})
+	})
+	userpb.RegisterUserServiceServer(grpcServer, userSvc)
 	scorepb.RegisterScoreServiceServer(grpcServer, services.NewScoreService(db, minioClient, minioBucket))
 	bandpb.RegisterBandServiceServer(grpcServer, services.NewBandService(db))
 	concertpb.RegisterConcertServiceServer(grpcServer, services.NewConcertService(db))

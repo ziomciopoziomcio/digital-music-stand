@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -60,7 +61,25 @@ func (m *Manager) GetProfiles() ([]Profile, error) {
 	return profiles, nil
 }
 
+func (m *Manager) GetProfile(id string) (Profile, error) {
+	profiles, err := m.GetProfiles()
+	if err != nil {
+		return Profile{}, err
+	}
+	for _, p := range profiles {
+		if p.ID == id {
+			return p, nil
+		}
+	}
+	return Profile{}, fmt.Errorf("profile not found")
+}
+
 func (m *Manager) CreateProfile(name, pin, color string) (Profile, error) {
+	trimmedName := strings.TrimSpace(name)
+	if trimmedName == "" {
+		return Profile{}, fmt.Errorf("profile name cannot be empty")
+	}
+
 	profiles, err := m.GetProfiles()
 	if err != nil {
 		return Profile{}, err
@@ -75,7 +94,7 @@ func (m *Manager) CreateProfile(name, pin, color string) (Profile, error) {
 
 	newProfile := Profile{
 		ID:        newID,
-		Name:      name,
+		Name:      trimmedName,
 		Color:     color,
 		PinHash:   pinHash,
 		CreatedAt: time.Now(),
@@ -95,13 +114,34 @@ func (m *Manager) CreateProfile(name, pin, color string) (Profile, error) {
 	return newProfile, nil
 }
 
+func (m *Manager) RenameProfile(id, newName string) error {
+	trimmed := strings.TrimSpace(newName)
+	if trimmed == "" {
+		return fmt.Errorf("profile name cannot be empty")
+	}
+
+	profiles, err := m.GetProfiles()
+	if err != nil {
+		return err
+	}
+
+	for i, p := range profiles {
+		if p.ID == id {
+			profiles[i].Name = trimmed
+			return m.saveProfiles(profiles)
+		}
+	}
+
+	return fmt.Errorf("profile not found")
+}
+
 func (m *Manager) DeleteProfile(id string) error {
 	profiles, err := m.GetProfiles()
 	if err != nil {
 		return err
 	}
 
-	var updated []Profile
+	updated := make([]Profile, 0, len(profiles))
 	found := false
 	for _, p := range profiles {
 		if p.ID == id {
@@ -115,11 +155,11 @@ func (m *Manager) DeleteProfile(id string) error {
 		return fmt.Errorf("profile not found")
 	}
 
-	if err := m.saveProfiles(updated); err != nil {
-		return err
+	if err := os.RemoveAll(m.GetProfilePath(id)); err != nil {
+		return fmt.Errorf("failed to remove profile files: %w", err)
 	}
 
-	return os.RemoveAll(m.GetProfilePath(id))
+	return m.saveProfiles(updated)
 }
 
 func (m *Manager) VerifyPin(id, pin string) bool {

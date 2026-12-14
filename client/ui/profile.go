@@ -34,6 +34,7 @@ func BuildProfile(
 	createBand func(name string) error,
 	inviteMember func(bandID uint32, email string) error,
 	changePassword func(oldPassword, newPassword string) error,
+	deleteAccount func(password string) error,
 	listMembers func(bandID uint32) ([]MemberInfo, error),
 	removeMember func(bandID uint32, userID uint32, email string) error,
 	hasCredentials bool,
@@ -96,12 +97,48 @@ func BuildProfile(
 	})
 
 	logoutBtn := NewTouchButtonWithIcon("Logout from Cloud", theme.LogoutIcon(), onCloudLogout)
-	logoutBtn.Importance = widget.DangerImportance
+	logoutBtn.Importance = widget.WarningImportance
+
+	deleteAccountBtn := NewTouchButtonWithIcon("Delete Account", theme.DeleteIcon(), func() {
+		warningLabel := widget.NewLabel("This permanently deletes your cloud account, uploaded scores, concerts, and managed bands from the server. Your local offline profile stays on this device.")
+		warningLabel.Wrapping = fyne.TextWrapWord
+
+		passEntry := NewAutoKeyboardPasswordEntry()
+		passEntry.SetPlaceHolder("Current Password")
+
+		form := container.NewVBox(
+			warningLabel,
+			widget.NewLabel("Enter your password to confirm:"),
+			passEntry,
+		)
+
+		dialog.ShowCustomConfirm("Delete Cloud Account", "Delete Permanently", "Cancel", form, func(confirm bool) {
+			if !confirm {
+				return
+			}
+			if passEntry.Text == "" {
+				dialog.ShowInformation("Error", "Please enter your password to confirm.", w)
+				return
+			}
+			if deleteAccount == nil {
+				return
+			}
+			if err := deleteAccount(passEntry.Text); err != nil {
+				dialog.ShowError(formatErr(err), w)
+				return
+			}
+			if onCloudLogout != nil {
+				onCloudLogout()
+			}
+			dialog.ShowInformation("Account Deleted", "Your cloud account has been permanently deleted. You are now working in offline mode.", w)
+		}, w)
+	})
+	deleteAccountBtn.Importance = widget.DangerImportance
 
 	accountSection := container.NewVBox(
 		widget.NewLabelWithStyle("Account Settings", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		statusLabel,
-		container.NewHBox(changePassBtn, logoutBtn),
+		container.NewHBox(changePassBtn, logoutBtn, deleteAccountBtn),
 		widget.NewSeparator(),
 	)
 

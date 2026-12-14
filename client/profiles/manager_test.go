@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -176,5 +177,127 @@ func TestProfileManager_ZeroCrossProfileLeakage(t *testing.T) {
 	recsA, err := dbA.GetRecordingsForScore(scoreAID)
 	if err != nil || len(recsA) != 1 || recsA[0].Name != "Take 1" {
 		t.Fatalf("expected 1 recording in Profile A, got %+v (err=%v)", recsA, err)
+	}
+}
+
+func TestProfileManager_RenameAndGetProfile(t *testing.T) {
+	baseDir := t.TempDir()
+	mgr, err := profiles.NewManager(baseDir)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+
+	if _, err := mgr.CreateProfile("   ", "", "blue"); err == nil {
+		t.Fatalf("expected CreateProfile to reject whitespace-only name")
+	}
+
+	created, err := mgr.CreateProfile("Soloist", "5678", "purple")
+	if err != nil {
+		t.Fatalf("CreateProfile failed: %v", err)
+	}
+
+	markerFile := filepath.Join(mgr.GetProfilePath(created.ID), "marker.txt")
+	if err := os.WriteFile(markerFile, []byte("keep-me"), 0644); err != nil {
+		t.Fatalf("write marker file: %v", err)
+	}
+
+	got, err := mgr.GetProfile(created.ID)
+	if err != nil {
+		t.Fatalf("GetProfile failed: %v", err)
+	}
+	if got.Name != "Soloist" || got.Color != "purple" || got.PinHash != created.PinHash {
+		t.Fatalf("unexpected GetProfile result: %+v", got)
+	}
+
+	if _, err := mgr.GetProfile("missing-id"); err == nil {
+		t.Errorf("expected GetProfile for missing ID to fail")
+	}
+
+	if err := mgr.RenameProfile(created.ID, "  Concertmaster  "); err != nil {
+		t.Fatalf("RenameProfile failed: %v", err)
+	}
+
+	renamed, err := mgr.GetProfile(created.ID)
+	if err != nil {
+		t.Fatalf("GetProfile after rename failed: %v", err)
+	}
+	if renamed.Name != "Concertmaster" {
+		t.Errorf("expected trimmed name 'Concertmaster', got %q", renamed.Name)
+	}
+	if renamed.ID != created.ID || renamed.Color != created.Color || renamed.PinHash != created.PinHash {
+		t.Errorf("RenameProfile altered immutable/unrelated fields: got %+v, want metadata from %+v", renamed, created)
+	}
+	if !mgr.VerifyPin(created.ID, "5678") {
+		t.Errorf("expected PIN to remain valid after rename")
+	}
+	if data, err := os.ReadFile(markerFile); err != nil || string(data) != "keep-me" {
+		t.Errorf("expected profile files to be preserved after rename, err=%v data=%q", err, string(data))
+	}
+
+	for _, bad := range []string{"", "   \t\n  "} {
+		if err := mgr.RenameProfile(created.ID, bad); err == nil {
+			t.Errorf("expected RenameProfile(%q) to fail", bad)
+		}
+	}
+	if err := mgr.RenameProfile("unknown-id", "Valid Name"); err == nil {
+		t.Errorf("expected RenameProfile for unknown ID to fail")
+	}
+}
+
+func TestProfileManager_DeleteLastProfileValidJSONAndClosedDB(t *testing.T) {
+	baseDir := t.TempDir()
+	mgr, err := profiles.NewManager(baseDir)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+
+	p, err := mgr.CreateProfile("Temporary", "1234", "green")
+	if err != nil {
+		t.Fatalf("CreateProfile failed: %v", err)
+	}
+
+	profileDir := mgr.GetProfilePath(p.ID)
+	dbMgr, err := localdb.NewDBManager(filepath.Join(profileDir, "musicstand.db"))
+	if err != nil {
+		t.Fatalf("NewDBManager failed: %v", err)
+	}
+
+	srcPDF := filepath.Join(profileDir, "scores", "test.pdf")
+	if err := os.WriteFile(srcPDF, []byte("%PDF-1.4\n%%EOF\n"), 0644); err != nil {
+		t.Fatalf("write pdf: %v", err)
+	}
+	if _, err := dbMgr.AddConcert("Recital", "Hall", "2026-06-01", nil); err != nil {
+		_ = dbMgr.Close()
+		t.Fatalf("AddConcert failed: %v", err)
+	}
+	if err := dbMgr.Close(); err != nil {
+		t.Fatalf("Close DB before DeleteProfile failed: %v", err)
+	}
+
+	if err := mgr.DeleteProfile(p.ID); err != nil {
+		t.Fatalf("DeleteProfile failed: %v", err)
+	}
+	if _, err := os.Stat(profileDir); !os.IsNotExist(err) {
+		t.Errorf("expected profile dir to be deleted, stat err=%v", err)
+	}
+
+	remaining, err := mgr.GetProfiles()
+	if err != nil {
+		t.Fatalf("GetProfiles after deleting last profile failed: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining profiles, got %d", len(remaining))
+	}
+
+	rawRegistry, err := os.ReadFile(filepath.Join(baseDir, "profiles.json"))
+	if err != nil {
+		t.Fatalf("read profiles.json: %v", err)
+	}
+	if trimmed := strings.TrimSpace(string(rawRegistry)); trimmed != "[]" {
+		t.Errorf("expected profiles.json to contain '[]', got %q", trimmed)
+	}
+
+	if err := mgr.DeleteProfile("non-existent"); err == nil {
+		t.Errorf("expected deleting unknown profile to return an error")
 	}
 }

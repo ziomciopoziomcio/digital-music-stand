@@ -31,6 +31,7 @@ type Manager struct {
 	CurrentPIN string
 	Status     State
 	UploadDir  string
+	server     *http.Server
 }
 
 func NewManager(uploadDir string) *Manager {
@@ -166,12 +167,31 @@ func (m *Manager) Start(port int) error {
 	}
 
 	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: handler,
+	}
+
+	m.mu.Lock()
+	m.server = srv
+	m.mu.Unlock()
 
 	go func() {
-		if err := http.ListenAndServe(addr, handler); err != nil {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fmt.Printf("WEB SERVER ERROR: %v\n", err)
 		}
 	}()
+	return nil
+}
+
+func (m *Manager) Stop() error {
+	m.mu.Lock()
+	srv := m.server
+	m.server = nil
+	m.mu.Unlock()
+	if srv != nil {
+		return srv.Close()
+	}
 	return nil
 }
 
