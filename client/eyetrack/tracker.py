@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 
 os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
@@ -88,16 +89,47 @@ def print_error(msg):
     send_data({"x": 0.5, "y": 0.5, "frame": base64.b64encode(buffer).decode('utf-8')})
 
 
+def open_camera(camera_id):
+    cap = None
+    if os.name == "nt" or sys.platform == "win32":
+        cap = cv2.VideoCapture(camera_id, cv2.CAP_DSHOW)
+    elif sys.platform.startswith("linux"):
+        cap = cv2.VideoCapture(camera_id, cv2.CAP_V4L2)
+
+    if cap is None or not cap.isOpened():
+        if cap is not None:
+            cap.release()
+        cap = cv2.VideoCapture(camera_id)
+
+    if cap.isOpened():
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--camera', type=int, default=0)
     parser.add_argument('--preview', type=int, default=0)
     args = parser.parse_args()
 
+    # Overlap camera acquisition with MediaPipe model import and initialization.
+    cam_holder = {"cap": None}
+
+    def _init_cam():
+        cam_holder["cap"] = open_camera(args.camera)
+
+    cam_thread = threading.Thread(target=_init_cam, daemon=True)
+    cam_thread.start()
+
     try:
         import mediapipe as mp
         mp_face_mesh = mp.solutions.face_mesh
     except Exception as e:
+        cam_thread.join(timeout=2.0)
+        if cam_holder["cap"] is not None:
+            cam_holder["cap"].release()
         msg = f"MP Err: {str(e)} ({sys.executable})"
         while True:
             if args.preview == 1:
@@ -106,19 +138,22 @@ def main():
                 send_data({"x": 0.5, "y": 0.5})
             time.sleep(1)
 
-    cap = cv2.VideoCapture(args.camera)
-    if not cap.isOpened():
-        while True:
-            if args.preview == 1:
-                print_error(f"Cannot open camera {args.camera}!")
-            else:
-                send_data({"x": 0.5, "y": 0.5})
-            time.sleep(1)
-
     filter_x = EMAFilter(alpha=0.15)
     filter_y = EMAFilter(alpha=0.15)
 
     with mp_face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5, min_tracking_confidence=0.5) as face_mesh:
+        cam_thread.join()
+        cap = cam_holder["cap"]
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                cap.release()
+            while True:
+                if args.preview == 1:
+                    print_error(f"Cannot open camera {args.camera}!")
+                else:
+                    send_data({"x": 0.5, "y": 0.5})
+                time.sleep(1)
+
         while cap.isOpened():
             success, image = cap.read()
             if not success:
@@ -157,7 +192,8 @@ def main():
 
             send_data(out_dict)
 
-    cap.release()
+    if cap is not None:
+        cap.release()
 
 
 if __name__ == "__main__":

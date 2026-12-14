@@ -105,6 +105,16 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 	stopChan := make(chan struct{})
 
 	go func() {
+		syncTracker := func() {
+			if app.Preferences().BoolWithFallback("eyetrack_enabled", false) {
+				camID := app.Preferences().IntWithFallback("eyetrack_camera", 0)
+				_ = tracker.Start(camID, false)
+			} else {
+				tracker.Stop()
+			}
+		}
+		syncTracker()
+
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -113,12 +123,7 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 				tracker.Stop()
 				return
 			case <-ticker.C:
-				if app.Preferences().BoolWithFallback("eyetrack_enabled", false) {
-					camID := app.Preferences().IntWithFallback("eyetrack_camera", 0)
-					_ = tracker.Start(camID, false)
-				} else {
-					tracker.Stop()
-				}
+				syncTracker()
 			}
 		}
 	}()
