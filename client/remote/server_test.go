@@ -241,3 +241,56 @@ func TestRemoteServer_HTTPAuthAndEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteServer_SetProfileNameUpdatesUDPDiscovery(t *testing.T) {
+	srv := NewServer(0, nil, "Initial Stand")
+	if got := srv.GetProfileName(); got != "Initial Stand" {
+		t.Fatalf("initial GetProfileName: got %q, want %q", got, "Initial Stand")
+	}
+
+	srvAddr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("resolve udp: %v", err)
+	}
+	udpConn, err := net.ListenUDP("udp4", srvAddr)
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer udpConn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		srv.serveUDPDiscovery(udpConn)
+		close(done)
+	}()
+
+	srv.SetProfileName("Renamed Stand")
+	if got := srv.GetProfileName(); got != "Renamed Stand" {
+		t.Fatalf("after SetProfileName: got %q, want %q", got, "Renamed Stand")
+	}
+
+	cliConn, err := net.DialUDP("udp4", nil, udpConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer cliConn.Close()
+
+	_ = cliConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := cliConn.Write([]byte("DMS_DISCOVER")); err != nil {
+		t.Fatalf("write DMS_DISCOVER: %v", err)
+	}
+
+	buf := make([]byte, 256)
+	n, err := cliConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read discovery response: %v", err)
+	}
+
+	parts := strings.Split(string(buf[:n]), "|")
+	if len(parts) != 2 || parts[1] != "Renamed Stand" {
+		t.Fatalf("unexpected UDP discovery payload after rename: %q", string(buf[:n]))
+	}
+
+	_ = udpConn.Close()
+	<-done
+}

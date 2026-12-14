@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -151,4 +152,21 @@ func TestWebserver_NetworkAddressHelpers(t *testing.T) {
 		t.Errorf("expected non-empty GetLocalIP()")
 	}
 	_ = webserver.GetLocalIPv4Addresses()
+}
+
+func TestWebserver_StartAndStop(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	mgr := webserver.NewManager(t.TempDir())
+	if err := mgr.Start(port); err != nil {
+		t.Fatalf("Start(%d) failed: %v", port, err)
+	}
+	if err := mgr.Stop(); err != nil {
+		t.Fatalf("Stop() failed: %v", err)
+	}
 }
