@@ -25,6 +25,7 @@ import (
 	"github.com/ziomciopoziomcio/digital-music-stand/client/profiles"
 	"github.com/ziomciopoziomcio/digital-music-stand/client/remote"
 	"github.com/ziomciopoziomcio/digital-music-stand/client/ui"
+	"github.com/ziomciopoziomcio/digital-music-stand/client/updater"
 	"github.com/ziomciopoziomcio/digital-music-stand/client/webserver"
 	"github.com/ziomciopoziomcio/digital-music-stand/contracts/gen/bandpb"
 	"github.com/ziomciopoziomcio/digital-music-stand/contracts/gen/concertpb"
@@ -35,6 +36,10 @@ import (
 var AppVersion = "client-v0.1.0-alpha.1"
 
 func main() {
+	if updater.HandleUpdaterArgs(os.Args[1:]) {
+		return
+	}
+
 	myApp := app.NewWithID("com.digitalmusicstand.client")
 	_ = ui.ForceEnglishLocale()
 	myWindow := myApp.NewWindow("Digital Music Stand")
