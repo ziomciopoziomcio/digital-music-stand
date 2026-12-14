@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,10 +19,35 @@ import (
 //go:embed tracker.py
 var trackerScript []byte
 
+const DefaultMaxHeadYaw = 0.35
+
 type GazePoint struct {
-	X     float64 `json:"x"`
-	Y     float64 `json:"y"`
-	Frame string  `json:"frame"`
+	X            float64 `json:"x"`
+	Y            float64 `json:"y"`
+	Frame        string  `json:"frame"`
+	HeadYaw      float64 `json:"yaw,omitempty"`
+	FaceFrontal  *bool   `json:"face_frontal,omitempty"`
+	FaceDetected *bool   `json:"face_detected,omitempty"`
+}
+
+func (p GazePoint) IsFaceDetected() bool {
+	if p.FaceDetected != nil {
+		return *p.FaceDetected
+	}
+	return true
+}
+
+func (p GazePoint) IsFaceFrontal(maxYaw float64) bool {
+	if !p.IsFaceDetected() {
+		return false
+	}
+	if p.FaceFrontal != nil && !*p.FaceFrontal {
+		return false
+	}
+	if maxYaw > 0 && math.Abs(p.HeadYaw) > maxYaw {
+		return false
+	}
+	return true
 }
 
 type Tracker struct {
