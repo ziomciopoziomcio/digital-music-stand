@@ -455,7 +455,7 @@ func BuildSettings(w fyne.Window, app fyne.App, currentVersion string, onClose f
 					return
 				}
 
-				dialog.ShowConfirm("Update Available", fmt.Sprintf("Version %s is available. Do you want to download and restart now?", newVer), func(confirm bool) {
+				ShowConfirm("Update Available", fmt.Sprintf("Version %s is available. Do you want to download and restart now?", newVer), func(confirm bool) {
 					if confirm {
 						downloadContent := container.NewVBox(
 							widget.NewLabel("Downloading and applying update..."),

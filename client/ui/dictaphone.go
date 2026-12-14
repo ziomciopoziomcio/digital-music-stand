@@ -194,7 +194,7 @@ func ShowDictaphoneDialog(w fyne.Window, db *localdb.DBManager, recorder *audio.
 			})
 
 			deleteBtn := NewTouchButtonWithIcon("", theme.DeleteIcon(), func() {
-				dialog.ShowConfirm("Delete", "Delete this recording permanently?", func(b bool) {
+				ShowConfirm("Delete", "Delete this recording permanently?", func(b bool) {
 					if b {
 						os.Remove(rec.FilePath)
 						db.DeleteRecording(rec.ID)

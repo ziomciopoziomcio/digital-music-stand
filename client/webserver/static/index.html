@@ -71,8 +71,10 @@
     <div id="upload-section" style="display:none;">
         <hr style="margin: 25px 0; border:0; border-top:1px solid #edf2f7;">
         <h3>Upload Sheet Music (PDF)</h3>
-        <input type="file" id="pdf-file" accept=".pdf">
-        <button onclick="uploadFile()">Upload File</button>
+        <input type="file" id="pdf-file" accept=".pdf" multiple>
+        <div id="file-list" style="text-align:left; font-size:13px; color:#555; margin-bottom:12px;"></div>
+        <button id="upload-btn" onclick="uploadFile()">Upload PDF(s)</button>
+        <div id="upload-feedback" style="margin-top:12px; font-size:14px; font-weight:bold;"></div>
     </div>
 </div>
 
@@ -109,14 +111,33 @@
 
     requestPin();
 
+    document.getElementById('pdf-file').addEventListener('change', function () {
+        const listEl = document.getElementById('file-list');
+        if (this.files.length === 0) {
+            listEl.innerText = '';
+            return;
+        }
+        const names = Array.from(this.files).map(f => f.name);
+        listEl.innerText = this.files.length + ' file(s) selected: ' + names.join(', ');
+    });
+
     async function uploadFile() {
         const fileInput = document.getElementById('pdf-file');
+        const feedback = document.getElementById('upload-feedback');
+        const btn = document.getElementById('upload-btn');
         if (fileInput.files.length === 0) {
-            alert('Please select a PDF file first.');
+            feedback.style.color = '#c53030';
+            feedback.innerText = 'Please select one or more PDF files first.';
             return;
         }
         const formData = new FormData();
-        formData.append('pdf_file', fileInput.files[0]);
+        for (const file of fileInput.files) {
+            formData.append('pdf_file', file);
+        }
+
+        btn.disabled = true;
+        feedback.style.color = '#2b6cb0';
+        feedback.innerText = 'Uploading ' + fileInput.files.length + ' file(s)...';
 
         try {
             const res = await fetch('/api/upload', {
@@ -124,13 +145,20 @@
                 body: formData
             });
             if (res.ok) {
-                alert('File uploaded successfully!');
+                const data = await res.json();
+                feedback.style.color = '#2f855a';
+                feedback.innerText = data.message || 'Upload completed!';
                 fileInput.value = '';
+                document.getElementById('file-list').innerText = '';
             } else {
-                alert('Upload failed. Unauthorized or session expired.');
+                feedback.style.color = '#c53030';
+                feedback.innerText = 'Upload failed. Unauthorized or invalid PDF file.';
             }
         } catch (err) {
-            alert('Upload error: ' + err.message);
+            feedback.style.color = '#c53030';
+            feedback.innerText = 'Upload error: ' + err.message;
+        } finally {
+            btn.disabled = false;
         }
     }
 </script>

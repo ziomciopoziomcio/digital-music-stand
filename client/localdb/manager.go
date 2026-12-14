@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/google/uuid"
 	_ "github.com/mattn/go-sqlite3"
@@ -18,6 +20,7 @@ type Score struct {
 	IsOwner    bool
 	IsDeleted  bool
 	LocalAlias string
+	Folder     string
 }
 
 func (s Score) DisplayTitle() string {
@@ -73,7 +76,19 @@ type Notification struct {
 }
 
 type DBManager struct {
-	db *sql.DB
+	db        *sql.DB
+	scoresDir string
+}
+
+func (m *DBManager) SetScoresDir(dir string) {
+	m.scoresDir = dir
+}
+
+func (m *DBManager) resolvedScoresDir() string {
+	if m.scoresDir != "" {
+		return m.scoresDir
+	}
+	return "./scores"
 }
 
 func NewDBManager(dbPath string) (*DBManager, error) {
@@ -116,6 +131,9 @@ func NewDBManager(dbPath string) (*DBManager, error) {
 		title TEXT NOT NULL,
 		body TEXT NOT NULL,
 		status TEXT NOT NULL DEFAULT 'pending'
+	);
+	CREATE TABLE IF NOT EXISTS score_folders (
+		path TEXT PRIMARY KEY
 	);`
 
 	if _, err := db.Exec(query); err != nil {
@@ -128,6 +146,7 @@ func NewDBManager(dbPath string) (*DBManager, error) {
 	}
 
 	_, _ = db.Exec("ALTER TABLE scores ADD COLUMN local_alias TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec("ALTER TABLE scores ADD COLUMN folder TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE concerts ADD COLUMN local_alias TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE concerts ADD COLUMN can_edit INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE concert_items ADD COLUMN custom_title TEXT NOT NULL DEFAULT ''")
@@ -142,8 +161,73 @@ func (m *DBManager) Close() error {
 	return nil
 }
 
+// NormalizeFolderPath cleans slashes, trims whitespace, and strips dot segments.
+func NormalizeFolderPath(raw string) string {
+	cleaned := strings.ReplaceAll(raw, "\\", "/")
+	parts := strings.Split(cleaned, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return strings.Join(out, "/")
+}
+
+// ParentFolder returns the parent path of a normalized folder path, or "" for root-level folders.
+func ParentFolder(path string) string {
+	norm := NormalizeFolderPath(path)
+	idx := strings.LastIndex(norm, "/")
+	if idx < 0 {
+		return ""
+	}
+	return norm[:idx]
+}
+
+// ChildFolders returns sorted direct child folder paths under parent.
+func ChildFolders(allFolders []string, parent string) []string {
+	parentNorm := NormalizeFolderPath(parent)
+	prefix := ""
+	if parentNorm != "" {
+		prefix = parentNorm + "/"
+	}
+
+	seen := make(map[string]bool)
+	for _, f := range allFolders {
+		norm := NormalizeFolderPath(f)
+		if norm == "" {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(norm, prefix) {
+			continue
+		}
+		rem := strings.TrimPrefix(norm, prefix)
+		if rem == "" {
+			continue
+		}
+		seg := rem
+		if idx := strings.Index(rem, "/"); idx >= 0 {
+			seg = rem[:idx]
+		}
+		childPath := seg
+		if prefix != "" {
+			childPath = prefix + seg
+		}
+		seen[childPath] = true
+	}
+
+	children := make([]string, 0, len(seen))
+	for child := range seen {
+		children = append(children, child)
+	}
+	sort.Strings(children)
+	return children
+}
+
 func (m *DBManager) GetScores() ([]Score, error) {
-	rows, err := m.db.Query("SELECT id, title, file_path, checksum, is_owner, local_alias FROM scores WHERE is_deleted = 0 ORDER BY title")
+	rows, err := m.db.Query("SELECT id, title, file_path, checksum, is_owner, local_alias, folder FROM scores WHERE is_deleted = 0 ORDER BY title")
 	if err != nil {
 		return nil, err
 	}
@@ -153,17 +237,230 @@ func (m *DBManager) GetScores() ([]Score, error) {
 	for rows.Next() {
 		var s Score
 		var isOwner int
-		if err := rows.Scan(&s.ID, &s.Title, &s.FilePath, &s.Checksum, &isOwner, &s.LocalAlias); err != nil {
+		if err := rows.Scan(&s.ID, &s.Title, &s.FilePath, &s.Checksum, &isOwner, &s.LocalAlias, &s.Folder); err != nil {
 			return nil, err
 		}
 		s.IsOwner = isOwner == 1
+		s.Folder = NormalizeFolderPath(s.Folder)
 		scores = append(scores, s)
 	}
 	return scores, nil
 }
 
+func (m *DBManager) CreateFolder(path string) error {
+	norm := NormalizeFolderPath(path)
+	if norm == "" {
+		return fmt.Errorf("folder name cannot be empty")
+	}
+	segs := strings.Split(norm, "/")
+	for i := 1; i <= len(segs); i++ {
+		prefix := strings.Join(segs[:i], "/")
+		if _, err := m.db.Exec("INSERT OR IGNORE INTO score_folders (path) VALUES (?)", prefix); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *DBManager) GetFolders() ([]string, error) {
+	seen := make(map[string]bool)
+	addWithAncestors := func(raw string) {
+		norm := NormalizeFolderPath(raw)
+		if norm == "" {
+			return
+		}
+		segs := strings.Split(norm, "/")
+		for i := 1; i <= len(segs); i++ {
+			seen[strings.Join(segs[:i], "/")] = true
+		}
+	}
+
+	rows, err := m.db.Query("SELECT path FROM score_folders")
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		addWithAncestors(p)
+	}
+	rows.Close()
+
+	scoreRows, err := m.db.Query("SELECT DISTINCT folder FROM scores WHERE is_deleted = 0 AND folder != ''")
+	if err != nil {
+		return nil, err
+	}
+	for scoreRows.Next() {
+		var p string
+		if err := scoreRows.Scan(&p); err != nil {
+			scoreRows.Close()
+			return nil, err
+		}
+		addWithAncestors(p)
+	}
+	scoreRows.Close()
+
+	folders := make([]string, 0, len(seen))
+	for p := range seen {
+		folders = append(folders, p)
+	}
+	sort.Strings(folders)
+	return folders, nil
+}
+
+func (m *DBManager) RenameFolder(oldPath, newName string) error {
+	oldNorm := NormalizeFolderPath(oldPath)
+	if oldNorm == "" {
+		return fmt.Errorf("folder path cannot be empty")
+	}
+	cleanName := strings.TrimSpace(newName)
+	if cleanName == "" || cleanName == "." || cleanName == ".." || strings.ContainsAny(cleanName, "/\\") {
+		return fmt.Errorf("invalid folder name")
+	}
+
+	parent := ParentFolder(oldNorm)
+	newNorm := cleanName
+	if parent != "" {
+		newNorm = parent + "/" + cleanName
+	}
+	if newNorm == oldNorm {
+		return nil
+	}
+
+	existing, err := m.GetFolders()
+	if err != nil {
+		return err
+	}
+	for _, f := range existing {
+		if f == newNorm {
+			return fmt.Errorf("folder %q already exists", newNorm)
+		}
+	}
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, f := range existing {
+		if f == oldNorm {
+			if _, err := tx.Exec("UPDATE score_folders SET path = ? WHERE path = ?", newNorm, oldNorm); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("INSERT OR IGNORE INTO score_folders (path) VALUES (?)", newNorm); err != nil {
+				return err
+			}
+		} else if strings.HasPrefix(f, oldNorm+"/") {
+			updated := newNorm + strings.TrimPrefix(f, oldNorm)
+			if _, err := tx.Exec("UPDATE score_folders SET path = ? WHERE path = ?", updated, f); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := tx.Exec("UPDATE scores SET folder = ? WHERE folder = ?", newNorm, oldNorm); err != nil {
+		return err
+	}
+
+	var scoreFolders []string
+	rows, err := tx.Query("SELECT DISTINCT folder FROM scores WHERE folder LIKE ?", oldNorm+"/%")
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var sf string
+		if err := rows.Scan(&sf); err != nil {
+			rows.Close()
+			return err
+		}
+		scoreFolders = append(scoreFolders, sf)
+	}
+	rows.Close()
+
+	for _, sf := range scoreFolders {
+		updated := newNorm + strings.TrimPrefix(sf, oldNorm)
+		if _, err := tx.Exec("UPDATE scores SET folder = ? WHERE folder = ?", updated, sf); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (m *DBManager) DeleteFolder(path string) error {
+	norm := NormalizeFolderPath(path)
+	if norm == "" {
+		return fmt.Errorf("cannot delete root folder")
+	}
+
+	parent := ParentFolder(norm)
+	reparentPrefix := ""
+	if parent != "" {
+		reparentPrefix = parent + "/"
+	}
+
+	allFolders, err := m.GetFolders()
+	if err != nil {
+		return err
+	}
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec("UPDATE scores SET folder = ? WHERE folder = ?", parent, norm); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM score_folders WHERE path = ?", norm); err != nil {
+		return err
+	}
+
+	descPrefix := norm + "/"
+	for _, f := range allFolders {
+		if strings.HasPrefix(f, descPrefix) {
+			rest := strings.TrimPrefix(f, descPrefix)
+			updated := reparentPrefix + rest
+			if _, err := tx.Exec("UPDATE scores SET folder = ? WHERE folder = ?", updated, f); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("UPDATE score_folders SET path = ? WHERE path = ?", updated, f); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (m *DBManager) MoveScoreToFolder(scoreID, folder string) error {
+	norm := NormalizeFolderPath(folder)
+	if norm != "" {
+		if err := m.CreateFolder(norm); err != nil {
+			return err
+		}
+	}
+	_, err := m.db.Exec("UPDATE scores SET folder = ? WHERE id = ?", norm, scoreID)
+	return err
+}
+
 func (m *DBManager) AddScore(title, originalFilePath string) (string, error) {
-	if err := os.MkdirAll("./scores", 0755); err != nil {
+	return m.AddScoreInFolder(title, originalFilePath, "")
+}
+
+func (m *DBManager) AddScoreInFolder(title, originalFilePath, folder string) (string, error) {
+	folderNorm := NormalizeFolderPath(folder)
+	if folderNorm != "" {
+		_ = m.CreateFolder(folderNorm)
+	}
+
+	scoresDir := m.resolvedScoresDir()
+	if err := os.MkdirAll(scoresDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create scores directory: %w", err)
 	}
 
@@ -173,7 +470,7 @@ func (m *DBManager) AddScore(title, originalFilePath string) (string, error) {
 		ext = ".pdf"
 	}
 
-	destPath := filepath.Join("./scores", newID+ext)
+	destPath := filepath.Join(scoresDir, newID+ext)
 	absPath, err := filepath.Abs(destPath)
 	if err != nil {
 		absPath = destPath
@@ -187,7 +484,7 @@ func (m *DBManager) AddScore(title, originalFilePath string) (string, error) {
 		return "", fmt.Errorf("failed to copy score file locally: %w", err)
 	}
 
-	_, err = m.db.Exec("INSERT INTO scores (id, title, file_path, checksum, is_deleted) VALUES (?, ?, ?, '', 0)", newID, title, absPath)
+	_, err = m.db.Exec("INSERT INTO scores (id, title, file_path, checksum, is_deleted, folder) VALUES (?, ?, ?, '', 0, ?)", newID, title, absPath, folderNorm)
 	return newID, err
 }
 

@@ -8,7 +8,6 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -92,7 +91,7 @@ func WrapWithQuickSettings(w fyne.Window, a fyne.App, content fyne.CanvasObject,
 
 	quitBtn := NewTouchButtonWithIcon("Quit App", theme.CancelIcon(), func() {
 		closePanel()
-		dialog.ShowConfirm("Quit Application", "Are you sure you want to quit?", func(confirm bool) {
+		ShowConfirm("Quit Application", "Are you sure you want to quit?", func(confirm bool) {
 			if confirm {
 				a.Quit()
 			}

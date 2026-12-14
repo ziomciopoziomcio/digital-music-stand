@@ -206,3 +206,109 @@ func TestDBManager_OnDeleteCascade(t *testing.T) {
 		t.Fatalf("ON DELETE CASCADE not enforced: %d orphaned rows remain in concert_items after HardDeleteConcert (likely missing PRAGMA foreign_keys = ON)", afterCount)
 	}
 }
+
+func TestDBManager_ScoreFoldersCRUDAndSyncPreservation(t *testing.T) {
+	mgr := openLocalTestDB(t)
+	scoresDir := filepath.Join(t.TempDir(), "scores")
+	mgr.SetScoresDir(scoresDir)
+
+	if got := NormalizeFolderPath(" \\Classical / Bach\\./ "); got != "Classical/Bach" {
+		t.Fatalf("NormalizeFolderPath unexpected: %q", got)
+	}
+	if got := ParentFolder("Classical/Bach/Partitas"); got != "Classical/Bach" {
+		t.Fatalf("ParentFolder unexpected: %q", got)
+	}
+	if got := ParentFolder("Classical"); got != "" {
+		t.Fatalf("ParentFolder root-level unexpected: %q", got)
+	}
+
+	if err := mgr.CreateFolder("Classical/Bach"); err != nil {
+		t.Fatalf("CreateFolder nested: %v", err)
+	}
+	if err := mgr.CreateFolder("Jazz"); err != nil {
+		t.Fatalf("CreateFolder Jazz: %v", err)
+	}
+
+	folders, err := mgr.GetFolders()
+	if err != nil {
+		t.Fatalf("GetFolders: %v", err)
+	}
+	if len(folders) != 3 {
+		t.Fatalf("expected 3 folders (Classical, Classical/Bach, Jazz), got %v", folders)
+	}
+	rootChildren := ChildFolders(folders, "")
+	if len(rootChildren) != 2 || rootChildren[0] != "Classical" || rootChildren[1] != "Jazz" {
+		t.Fatalf("unexpected root ChildFolders: %v", rootChildren)
+	}
+	classicalChildren := ChildFolders(folders, "Classical")
+	if len(classicalChildren) != 1 || classicalChildren[0] != "Classical/Bach" {
+		t.Fatalf("unexpected Classical ChildFolders: %v", classicalChildren)
+	}
+
+	srcPDF := filepath.Join(t.TempDir(), "partita.pdf")
+	if err := os.WriteFile(srcPDF, []byte("%PDF-1.4\n%%EOF\n"), 0644); err != nil {
+		t.Fatalf("write pdf: %v", err)
+	}
+	scoreID, err := mgr.AddScoreInFolder("Partita No. 2", srcPDF, "Classical/Bach")
+	if err != nil {
+		t.Fatalf("AddScoreInFolder: %v", err)
+	}
+
+	// Simulate synced checksum and verify folder rename updates subtree without clearing checksum
+	if _, err := mgr.db.Exec("UPDATE scores SET checksum = 'chk-123' WHERE id = ?", scoreID); err != nil {
+		t.Fatalf("set checksum: %v", err)
+	}
+	if err := mgr.RenameFolder("Classical", "Baroque"); err != nil {
+		t.Fatalf("RenameFolder: %v", err)
+	}
+
+	scores, err := mgr.GetScores()
+	if err != nil || len(scores) != 1 {
+		t.Fatalf("GetScores after RenameFolder: %+v err=%v", scores, err)
+	}
+	if scores[0].Folder != "Baroque/Bach" || scores[0].Checksum != "chk-123" {
+		t.Fatalf("expected Folder='Baroque/Bach' and preserved checksum, got %+v", scores[0])
+	}
+
+	// Verify SyncScoreFromServer preserves local Folder assignment
+	if err := mgr.SyncScoreFromServer(scoreID, "Partita No. 2 (Urtext)", scores[0].FilePath, "chk-456", true); err != nil {
+		t.Fatalf("SyncScoreFromServer: %v", err)
+	}
+	scores, err = mgr.GetScores()
+	if err != nil || len(scores) != 1 {
+		t.Fatalf("GetScores after sync: %+v err=%v", scores, err)
+	}
+	if scores[0].Folder != "Baroque/Bach" || scores[0].Title != "Partita No. 2 (Urtext)" {
+		t.Fatalf("expected SyncScoreFromServer to preserve folder while updating title, got %+v", scores[0])
+	}
+
+	// Move to Jazz and verify checksum stays intact
+	if err := mgr.MoveScoreToFolder(scoreID, "Jazz"); err != nil {
+		t.Fatalf("MoveScoreToFolder: %v", err)
+	}
+	scores, _ = mgr.GetScores()
+	if scores[0].Folder != "Jazz" || scores[0].Checksum != "chk-456" {
+		t.Fatalf("expected Folder='Jazz' and preserved checksum 'chk-456', got %+v", scores[0])
+	}
+
+	// Move back into Baroque/Bach, then delete Baroque/Bach -> score moves up to Baroque
+	if err := mgr.MoveScoreToFolder(scoreID, "Baroque/Bach"); err != nil {
+		t.Fatalf("MoveScoreToFolder Baroque/Bach: %v", err)
+	}
+	if err := mgr.DeleteFolder("Baroque/Bach"); err != nil {
+		t.Fatalf("DeleteFolder Baroque/Bach: %v", err)
+	}
+	scores, _ = mgr.GetScores()
+	if scores[0].Folder != "Baroque" {
+		t.Fatalf("expected score moved to parent 'Baroque', got %q", scores[0].Folder)
+	}
+
+	// Delete Baroque -> score moves up to root ""
+	if err := mgr.DeleteFolder("Baroque"); err != nil {
+		t.Fatalf("DeleteFolder Baroque: %v", err)
+	}
+	scores, _ = mgr.GetScores()
+	if scores[0].Folder != "" {
+		t.Fatalf("expected score moved to root '', got %q", scores[0].Folder)
+	}
+}

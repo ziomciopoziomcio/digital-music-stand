@@ -151,7 +151,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 
 				editBtn := NewTouchButtonWithIcon("", theme.DocumentCreateIcon(), func() { openSetup(&concert) })
 				deleteBtn := NewTouchButtonWithIcon("", theme.DeleteIcon(), func() {
-					dialog.ShowConfirm("Delete Concert", fmt.Sprintf("Are you sure you want to delete '%s'?", concert.Name), func(confirmed bool) {
+					ShowConfirm("Delete Concert", fmt.Sprintf("Are you sure you want to delete '%s'?", concert.Name), func(confirmed bool) {
 						if confirmed {
 							_ = db.MarkConcertDeleted(concert.ID)
 							onDeleteConcert()
