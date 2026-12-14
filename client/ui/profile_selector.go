@@ -241,7 +241,7 @@ func showRenameProfileDialog(w fyne.Window, pm *profiles.Manager, profile profil
 }
 
 func showDeleteProfileConfirm(w fyne.Window, profileName string, onConfirm func()) {
-	dialog.ShowConfirm(
+	ShowConfirm(
 		"Delete Profile",
 		fmt.Sprintf("Are you sure you want to delete profile %q? All local scores, concerts, recordings, and settings for this profile will be permanently removed.", profileName),
 		func(confirm bool) {

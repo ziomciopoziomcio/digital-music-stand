@@ -193,7 +193,7 @@ func BuildProfile(
 								if member.Role == "pending" {
 									msg = fmt.Sprintf("Are you sure you want to cancel the invitation for %s?", member.Email)
 								}
-								dialog.ShowConfirm("Confirm Action", msg, func(confirm bool) {
+								ShowConfirm("Confirm Action", msg, func(confirm bool) {
 									if confirm {
 										err := removeMember(band.ID, member.UserID, member.Email)
 										if err != nil {

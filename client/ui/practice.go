@@ -359,7 +359,7 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 					})
 
 					deleteBtn := NewTouchButtonWithIcon("", theme.DeleteIcon(), func() {
-						dialog.ShowConfirm("Delete Score", fmt.Sprintf("Are you sure you want to delete '%s'?", score.Title), func(confirmed bool) {
+						ShowConfirm("Delete Score", fmt.Sprintf("Are you sure you want to delete '%s'?", score.Title), func(confirmed bool) {
 							if confirmed {
 								_ = db.MarkScoreDeleted(score.ID)
 								onScoresChanged()

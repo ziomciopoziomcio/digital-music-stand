@@ -36,6 +36,7 @@ var AppVersion = "client-v0.1.0-alpha.1"
 
 func main() {
 	myApp := app.NewWithID("com.digitalmusicstand.client")
+	_ = ui.ForceEnglishLocale()
 	myWindow := myApp.NewWindow("Digital Music Stand")
 
 	ui.ApplyAppTheme(myApp, "blue")
@@ -121,7 +122,7 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 	go func() {
 		for req := range remoteServer.PairRequestChan {
 			ip := strings.Split(req.IP, ":")[0]
-			dialog.ShowConfirm("Mobile Pilot Connection", fmt.Sprintf("Mobile device at IP %s is trying to connect. Allow?", ip), func(ok bool) {
+			ui.ShowConfirm("Mobile Pilot Connection", fmt.Sprintf("Mobile device at IP %s is trying to connect. Allow?", ip), func(ok bool) {
 				req.ResponseChan <- ok
 			}, myWindow)
 		}
@@ -477,7 +478,7 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 				if claims, ok := token.Claims.(jwt.MapClaims); ok {
 					if exp, ok := claims["exp"].(float64); ok {
 						if time.Until(time.Unix(int64(exp), 0)) < 24*time.Hour {
-							dialog.ShowConfirm("Warning",
+							ui.ShowConfirm("Warning",
 								"Session expiring soon.",
 								func(confirm bool) {
 									if confirm {

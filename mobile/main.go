@@ -19,6 +19,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -83,8 +84,19 @@ func jsonFloatToInt(v interface{}) (int, bool) {
 	}
 }
 
+func forceEnglishLocale() {
+	const enJSON = `{"Advanced":"Advanced","Cancel":"Cancel","Confirm":"Confirm","Copy":"Copy","Create Folder":"Create Folder","Cut":"Cut","Enter filename":"Enter filename","Error":"Error","Favourites":"Favourites","File":"File","Folder":"Folder","New Folder":"New Folder","No":"No","OK":"OK","Open":"Open","Paste":"Paste","Quit":"Quit","Redo":"Redo","Save":"Save","Select all":"Select all","Show Hidden Files":"Show Hidden Files","Undo":"Undo","Yes":"Yes"}`
+	sysLoc := lang.SystemLocale()
+	for _, loc := range []fyne.Locale{sysLoc, fyne.Locale(sysLoc.LanguageString()), "pl", "de", "fr", "es"} {
+		if loc.String() != "" {
+			_ = lang.AddTranslationsForLocale([]byte(enJSON), loc)
+		}
+	}
+}
+
 func main() {
 	myApp := app.NewWithID("com.digitalmusicstand.mobile")
+	forceEnglishLocale()
 	myWindow := myApp.NewWindow("DMS Remote")
 	myWindow.Resize(fyne.NewSize(360, 800))
 
