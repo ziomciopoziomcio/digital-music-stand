@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,9 +127,13 @@ func (t *Tracker) Start(cameraID int, preview bool) error {
 		prevArg = "1"
 	}
 
-	t.cmd = exec.Command(pyCmd, scriptPath, "--camera", strconv.Itoa(cameraID), "--preview", prevArg)
-	t.cmd.Stderr = os.Stderr
+	cmd := exec.Command(pyCmd, scriptPath, "--camera", strconv.Itoa(cameraID), "--preview", prevArg)
+	cmd.Stderr = os.Stderr
+	return t.startCmd(cmd)
+}
 
+func (t *Tracker) startCmd(cmd *exec.Cmd) error {
+	t.cmd = cmd
 	stdout, err := t.cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -139,23 +144,28 @@ func (t *Tracker) Start(cameraID int, preview bool) error {
 	t.isRunning = true
 
 	go func() {
-		scanner := bufio.NewScanner(stdout)
-		buf := make([]byte, 0, 64*1024)
-		scanner.Buffer(buf, 2*1024*1024)
-		for scanner.Scan() {
-			var p GazePoint
-			if err := json.Unmarshal(scanner.Bytes(), &p); err == nil {
-				select {
-				case t.GazeChan <- p:
-				default:
-				}
-			}
-		}
-		t.mu.Lock()
-		t.isRunning = false
-		t.mu.Unlock()
+		t.consumeOutput(stdout)
+		_ = cmd.Wait()
 	}()
 	return nil
+}
+
+func (t *Tracker) consumeOutput(stdout io.Reader) {
+	scanner := bufio.NewScanner(stdout)
+	buf := make([]byte, 0, 64*1024)
+	scanner.Buffer(buf, 2*1024*1024)
+	for scanner.Scan() {
+		var p GazePoint
+		if err := json.Unmarshal(scanner.Bytes(), &p); err == nil {
+			select {
+			case t.GazeChan <- p:
+			default:
+			}
+		}
+	}
+	t.mu.Lock()
+	t.isRunning = false
+	t.mu.Unlock()
 }
 
 func (t *Tracker) Stop() {

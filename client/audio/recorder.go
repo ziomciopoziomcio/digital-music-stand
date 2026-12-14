@@ -49,11 +49,7 @@ func NewRecorderAudio() (*RecorderAudio, error) {
 	deviceConfig.SampleRate = r.sampleRate
 
 	onRecvFrames := func(pOutputSample, pInputSamples []byte, framecount uint32) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if r.isRecording && r.file != nil {
-			binary.Write(r.file, binary.LittleEndian, pInputSamples)
-		}
+		r.writeCapturedFrames(pInputSamples)
 	}
 
 	device, err := malgo.InitDevice(ctx.Context, deviceConfig, malgo.DeviceCallbacks{
@@ -168,33 +164,7 @@ func (r *RecorderAudio) PlayRecording(filePath string, onFinish func()) error {
 	playConfig.SampleRate = r.sampleRate
 
 	onSendFrames := func(pOutputSample, pInputSamples []byte, framecount uint32) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-
-		if !r.isPlaying || r.isPaused {
-			for i := range pOutputSample {
-				pOutputSample[i] = 0
-			}
-			return
-		}
-
-		bytesToRead := len(pOutputSample)
-		if r.playbackOffset >= len(r.playbackData) {
-			for i := range pOutputSample {
-				pOutputSample[i] = 0
-			}
-			return
-		}
-
-		end := r.playbackOffset + bytesToRead
-		if end > len(r.playbackData) {
-			end = len(r.playbackData)
-		}
-		copied := copy(pOutputSample, r.playbackData[r.playbackOffset:end])
-		for i := copied; i < len(pOutputSample); i++ {
-			pOutputSample[i] = 0
-		}
-		r.playbackOffset = end
+		r.readPlaybackFrames(pOutputSample)
 	}
 
 	device, err := malgo.InitDevice(r.ctx.Context, playConfig, malgo.DeviceCallbacks{
@@ -294,4 +264,42 @@ func (r *RecorderAudio) Close() {
 	if r.ctx != nil {
 		r.ctx.Free()
 	}
+}
+
+func (r *RecorderAudio) writeCapturedFrames(pInputSamples []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.isRecording && r.file != nil {
+		binary.Write(r.file, binary.LittleEndian, pInputSamples)
+	}
+}
+
+func (r *RecorderAudio) readPlaybackFrames(pOutputSample []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.isPlaying || r.isPaused {
+		for i := range pOutputSample {
+			pOutputSample[i] = 0
+		}
+		return
+	}
+
+	bytesToRead := len(pOutputSample)
+	if r.playbackOffset >= len(r.playbackData) {
+		for i := range pOutputSample {
+			pOutputSample[i] = 0
+		}
+		return
+	}
+
+	end := r.playbackOffset + bytesToRead
+	if end > len(r.playbackData) {
+		end = len(r.playbackData)
+	}
+	copied := copy(pOutputSample, r.playbackData[r.playbackOffset:end])
+	for i := copied; i < len(pOutputSample); i++ {
+		pOutputSample[i] = 0
+	}
+	r.playbackOffset = end
 }

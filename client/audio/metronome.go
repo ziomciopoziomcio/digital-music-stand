@@ -46,49 +46,7 @@ func NewMetronomeAudio() (*MetronomeAudio, error) {
 
 	onSendFrames := func(pOutputSample, pInputSamples []byte, framecount uint32) {
 		samples := unsafe.Slice((*float32)(unsafe.Pointer(&pOutputSample[0])), framecount)
-
-		m.mu.Lock()
-		defer m.mu.Unlock()
-
-		var triggerBeat bool
-
-		if m.playing {
-			elapsed := time.Since(m.startTime).Seconds()
-			expectedBeats := int(elapsed * (m.bpm / 60.0))
-
-			if expectedBeats >= m.nextBeat {
-				m.nextBeat = expectedBeats + 1
-				triggerBeat = true
-
-				beatInMeasure := expectedBeats % m.beatsPerMeasure
-				m.isAccent = (m.beatsPerMeasure > 1 && beatInMeasure == 0)
-
-				m.framesLeft = int(m.sampleRate) / 20
-				m.phase = 0
-			}
-		}
-
-		if triggerBeat && m.OnBeat != nil {
-			accent := m.isAccent
-			go m.OnBeat(accent)
-		}
-
-		for i := uint32(0); i < framecount; i++ {
-			if m.framesLeft > 0 {
-				freq := 1000.0
-				if m.isAccent {
-					freq = 2000.0
-				}
-				env := float32(m.framesLeft) / float32(int(m.sampleRate)/20)
-				samples[i] = float32(math.Sin(m.phase)) * env * 0.8
-
-				m.phase += 2 * math.Pi * freq / float64(m.sampleRate)
-				m.framesLeft--
-			} else {
-				samples[i] = 0
-				m.phase = 0
-			}
-		}
+		m.renderFrames(samples, time.Now())
 	}
 
 	device, err := malgo.InitDevice(ctx.Context, deviceConfig, malgo.DeviceCallbacks{
@@ -175,4 +133,49 @@ func (m *MetronomeAudio) PlayTick(isAccent bool) {
 	m.isAccent = isAccent
 	m.framesLeft = int(m.sampleRate) / 20
 	m.phase = 0
+}
+
+func (m *MetronomeAudio) renderFrames(samples []float32, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var triggerBeat bool
+
+	if m.playing {
+		elapsed := now.Sub(m.startTime).Seconds()
+		expectedBeats := int(elapsed * (m.bpm / 60.0))
+
+		if expectedBeats >= m.nextBeat {
+			m.nextBeat = expectedBeats + 1
+			triggerBeat = true
+
+			beatInMeasure := expectedBeats % m.beatsPerMeasure
+			m.isAccent = (m.beatsPerMeasure > 1 && beatInMeasure == 0)
+
+			m.framesLeft = int(m.sampleRate) / 20
+			m.phase = 0
+		}
+	}
+
+	if triggerBeat && m.OnBeat != nil {
+		accent := m.isAccent
+		go m.OnBeat(accent)
+	}
+
+	for i := 0; i < len(samples); i++ {
+		if m.framesLeft > 0 {
+			freq := 1000.0
+			if m.isAccent {
+				freq = 2000.0
+			}
+			env := float32(m.framesLeft) / float32(int(m.sampleRate)/20)
+			samples[i] = float32(math.Sin(m.phase)) * env * 0.8
+
+			m.phase += 2 * math.Pi * freq / float64(m.sampleRate)
+			m.framesLeft--
+		} else {
+			samples[i] = 0
+			m.phase = 0
+		}
+	}
 }

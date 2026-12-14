@@ -11,6 +11,87 @@ import (
 	"github.com/ziomciopoziomcio/digital-music-stand/client/eyetrack"
 )
 
+const (
+	defaultDwellDuration    = 3000 * time.Millisecond
+	defaultCooldownDuration = 1000 * time.Millisecond
+)
+
+type gazeStateMachine struct {
+	requiredDwellTime time.Duration
+	cooldownDuration  time.Duration
+	currentTarget     string
+	gazeStart         time.Time
+	cooldownUntil     time.Time
+	lastNormX         float64
+}
+
+func newGazeStateMachine() *gazeStateMachine {
+	return &gazeStateMachine{
+		requiredDwellTime: defaultDwellDuration,
+		cooldownDuration:  defaultCooldownDuration,
+	}
+}
+
+func (g *gazeStateMachine) step(point eyetrack.GazePoint, now time.Time, enabled, locked bool, minX, maxX float64) (zone string, progress float64, triggered string) {
+	if !enabled || locked {
+		g.currentTarget = ""
+		g.gazeStart = time.Time{}
+		return "", 0, ""
+	}
+
+	if maxX <= minX {
+		maxX = minX + 0.1
+	}
+
+	normX := (point.X - minX) / (maxX - minX)
+	if normX < 0 {
+		normX = 0
+	}
+	if normX > 1 {
+		normX = 1
+	}
+	g.lastNormX = normX
+
+	if !g.cooldownUntil.IsZero() && now.Before(g.cooldownUntil) {
+		g.currentTarget = ""
+		return "", 0, ""
+	}
+	g.cooldownUntil = time.Time{}
+
+	newTarget := ""
+	if normX < 0.20 {
+		newTarget = "PREV"
+	} else if normX > 0.80 {
+		newTarget = "NEXT"
+	}
+
+	if newTarget != g.currentTarget {
+		g.currentTarget = newTarget
+		g.gazeStart = now
+		return newTarget, 0, ""
+	}
+
+	if g.currentTarget == "" {
+		return "", 0, ""
+	}
+
+	elapsed := now.Sub(g.gazeStart)
+	progress = float64(elapsed) / float64(g.requiredDwellTime)
+	if progress > 1 {
+		progress = 1
+	}
+
+	if elapsed >= g.requiredDwellTime {
+		triggeredZone := g.currentTarget
+		g.currentTarget = ""
+		g.gazeStart = now
+		g.cooldownUntil = now.Add(g.cooldownDuration)
+		return triggeredZone, 1, triggeredZone
+	}
+
+	return g.currentTarget, progress, ""
+}
+
 func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked func() bool) (*fyne.Container, func()) {
 	tracker := eyetrack.GetTracker()
 
@@ -43,9 +124,8 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 	}()
 
 	go func() {
-		var gazeTimer time.Time
-		var currentTarget string
-		requiredDwellTime := 3000 * time.Millisecond
+		sm := newGazeStateMachine()
+		var lastZone string
 
 		for {
 			select {
@@ -54,13 +134,15 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 			case point := <-tracker.GazeChan:
 				enabled := app.Preferences().BoolWithFallback("eyetrack_enabled", false)
 				winSize := w.Canvas().Size()
+				locked := (isLocked != nil && isLocked()) || winSize.Width == 0 || winSize.Height == 0
 
-				if !enabled || winSize.Width == 0 || winSize.Height == 0 || (isLocked != nil && isLocked()) {
+				if !enabled || locked {
+					sm.step(point, time.Now(), false, true, 0.3, 0.7)
+					lastZone = ""
 					leftZone.FillColor = color.Transparent
 					rightZone.FillColor = color.Transparent
 					gazeProgressCircle.Hide()
 					overlay.Refresh()
-					currentTarget = ""
 					continue
 				}
 
@@ -73,36 +155,17 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 				minX := app.Preferences().FloatWithFallback("eyetrack_min_x", 0.3)
 				maxX := app.Preferences().FloatWithFallback("eyetrack_max_x", 0.7)
 
-				if maxX <= minX {
-					maxX = minX + 0.1
-				}
-
-				normX := (point.X - minX) / (maxX - minX)
-				if normX < 0 {
-					normX = 0
-				}
-				if normX > 1 {
-					normX = 1
-				}
-
-				newTarget := ""
-				if normX < 0.20 {
-					newTarget = "PREV"
-				} else if normX > 0.80 {
-					newTarget = "NEXT"
-				}
-
+				zone, progress, triggered := sm.step(point, time.Now(), enabled, false, minX, maxX)
 				activeColor := color.NRGBA{R: 56, G: 189, B: 248, A: 60}
 
-				if newTarget != currentTarget {
-					currentTarget = newTarget
-					gazeTimer = time.Now()
+				if zone != lastZone && triggered == "" {
+					lastZone = zone
 					gazeProgressCircle.Hide()
 
-					if newTarget == "PREV" {
+					if zone == "PREV" {
 						leftZone.FillColor = activeColor
 						rightZone.FillColor = color.Transparent
-					} else if newTarget == "NEXT" {
+					} else if zone == "NEXT" {
 						leftZone.FillColor = color.Transparent
 						rightZone.FillColor = activeColor
 					} else {
@@ -116,13 +179,30 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 					continue
 				}
 
-				if currentTarget != "" {
-					elapsed := time.Since(gazeTimer)
-					progress := float64(elapsed) / float64(requiredDwellTime)
+				if triggered != "" {
+					gazeProgressCircle.Hide()
+					successColor := color.NRGBA{R: 34, G: 197, B: 94, A: 100}
+					if triggered == "PREV" {
+						leftZone.FillColor = successColor
+						leftZone.Refresh()
+						if onPrev != nil {
+							onPrev()
+						}
+					} else {
+						rightZone.FillColor = successColor
+						rightZone.Refresh()
+						if onNext != nil {
+							onNext()
+						}
+					}
+					lastZone = ""
+					continue
+				}
 
+				if zone != "" {
 					size := float32(120 * progress)
 					var circleX float32
-					if currentTarget == "PREV" {
+					if zone == "PREV" {
 						circleX = (winSize.Width * 0.1) - (size / 2)
 					} else {
 						circleX = (winSize.Width * 0.9) - (size / 2)
@@ -132,29 +212,6 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 					gazeProgressCircle.Move(fyne.NewPos(circleX, winSize.Height/2-size/2))
 					gazeProgressCircle.Show()
 					gazeProgressCircle.Refresh()
-
-					if elapsed >= requiredDwellTime {
-						gazeTimer = time.Now()
-						gazeProgressCircle.Hide()
-
-						successColor := color.NRGBA{R: 34, G: 197, B: 94, A: 100}
-						if currentTarget == "PREV" {
-							leftZone.FillColor = successColor
-							leftZone.Refresh()
-							if onPrev != nil {
-								onPrev()
-							}
-						} else {
-							rightZone.FillColor = successColor
-							rightZone.Refresh()
-							if onNext != nil {
-								onNext()
-							}
-						}
-
-						time.Sleep(1 * time.Second)
-						currentTarget = ""
-					}
 				}
 			}
 		}

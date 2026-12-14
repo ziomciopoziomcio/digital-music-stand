@@ -1,0 +1,208 @@
+package localdb
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func openLocalTestDB(t *testing.T) *DBManager {
+	t.Helper()
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	dbPath := filepath.Join(workDir, "test_stand.db")
+	mgr, err := NewDBManager(dbPath)
+	if err != nil {
+		t.Fatalf("NewDBManager failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = mgr.Close()
+	})
+	return mgr
+}
+
+func TestDBManager_ScoreLifecycleAndAlias(t *testing.T) {
+	mgr := openLocalTestDB(t)
+
+	srcFile := filepath.Join(t.TempDir(), "etude.pdf")
+	if err := os.WriteFile(srcFile, []byte("%PDF-1.4\n%%EOF\n"), 0644); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	id, err := mgr.AddScore("Chopin Etude", srcFile)
+	if err != nil {
+		t.Fatalf("AddScore: %v", err)
+	}
+
+	scores, err := mgr.GetScores()
+	if err != nil || len(scores) != 1 {
+		t.Fatalf("GetScores: got %+v, err=%v", scores, err)
+	}
+	if scores[0].DisplayTitle() != "Chopin Etude" {
+		t.Errorf("DisplayTitle mismatch: got %q", scores[0].DisplayTitle())
+	}
+
+	// Set checksum then update title -> checksum must clear for sync push
+	if err := mgr.SyncScoreFromServer(id, "Chopin Etude", scores[0].FilePath, "chk-1", true); err != nil {
+		t.Fatalf("SyncScoreFromServer: %v", err)
+	}
+	if err := mgr.SetScoreAlias(id, "My Warmup Etude"); err != nil {
+		t.Fatalf("SetScoreAlias: %v", err)
+	}
+	if err := mgr.UpdateScore(id, "Chopin Etude Op. 10"); err != nil {
+		t.Fatalf("UpdateScore: %v", err)
+	}
+
+	scores, err = mgr.GetScores()
+	if err != nil || len(scores) != 1 {
+		t.Fatalf("GetScores after update: %+v, err=%v", scores, err)
+	}
+	if scores[0].Checksum != "" {
+		t.Errorf("expected checksum cleared on UpdateScore, got %q", scores[0].Checksum)
+	}
+	if scores[0].DisplayTitle() != "My Warmup Etude" {
+		t.Errorf("expected DisplayTitle to prefer LocalAlias, got %q", scores[0].DisplayTitle())
+	}
+
+	// Server overwrite preserves LocalAlias
+	if err := mgr.SyncScoreFromServer(id, "Server Renamed Title", scores[0].FilePath, "chk-2", true); err != nil {
+		t.Fatalf("SyncScoreFromServer overwrite: %v", err)
+	}
+	scores, _ = mgr.GetScores()
+	if scores[0].Title != "Server Renamed Title" || scores[0].LocalAlias != "My Warmup Etude" {
+		t.Errorf("local_alias did not survive server overwrite: %+v", scores[0])
+	}
+
+	// Soft deletion
+	if err := mgr.MarkScoreDeleted(id); err != nil {
+		t.Fatalf("MarkScoreDeleted: %v", err)
+	}
+	activeScores, _ := mgr.GetScores()
+	if len(activeScores) != 0 {
+		t.Errorf("expected soft-deleted score hidden from GetScores, got %d", len(activeScores))
+	}
+	deletedIDs, err := mgr.GetDeletedScoreIDs()
+	if err != nil || len(deletedIDs) != 1 || deletedIDs[0] != id {
+		t.Errorf("GetDeletedScoreIDs: got %+v, err=%v", deletedIDs, err)
+	}
+
+	// Hard deletion removes row and local PDF file
+	copiedPath := scores[0].FilePath
+	if err := mgr.HardDeleteScore(id); err != nil {
+		t.Fatalf("HardDeleteScore: %v", err)
+	}
+	if _, err := os.Stat(copiedPath); !os.IsNotExist(err) {
+		t.Errorf("expected local score file %s to be deleted, err=%v", copiedPath, err)
+	}
+	deletedIDs, _ = mgr.GetDeletedScoreIDs()
+	if len(deletedIDs) != 0 {
+		t.Errorf("expected 0 deleted IDs after HardDeleteScore, got %d", len(deletedIDs))
+	}
+}
+
+func TestDBManager_ConcertLifecycleAndAliasCustomTitleSurvival(t *testing.T) {
+	mgr := openLocalTestDB(t)
+
+	srcFile := filepath.Join(t.TempDir(), "piece.pdf")
+	_ = os.WriteFile(srcFile, []byte("%PDF-1.4\n%%EOF\n"), 0644)
+	scoreID, err := mgr.AddScore("Symphony No. 5", srcFile)
+	if err != nil {
+		t.Fatalf("AddScore: %v", err)
+	}
+
+	breakMin := 15
+	concertID, err := mgr.AddConcert("Spring Gala", "Philharmonic", "2026-05-01 19:00", []SetlistItem{
+		{ScoreID: &scoreID},
+		{BreakMin: &breakMin, CustomTitle: "Intermission"},
+	})
+	if err != nil {
+		t.Fatalf("AddConcert: %v", err)
+	}
+
+	if err := mgr.SetConcertAlias(concertID, "Main Stage Gala"); err != nil {
+		t.Fatalf("SetConcertAlias: %v", err)
+	}
+
+	concerts, err := mgr.GetConcerts()
+	if err != nil || len(concerts) != 1 {
+		t.Fatalf("GetConcerts: %+v err=%v", concerts, err)
+	}
+	if concerts[0].DisplayName() != "Main Stage Gala" {
+		t.Errorf("expected DisplayName 'Main Stage Gala', got %q", concerts[0].DisplayName())
+	}
+	if len(concerts[0].Items) != 2 || concerts[0].Items[1].CustomTitle != "Intermission" {
+		t.Fatalf("unexpected concert items: %+v", concerts[0].Items)
+	}
+
+	// Simulate server sync overwriting concert name and sending items without custom_title
+	remoteItems := []ConcertItem{
+		{ID: "ri-1", SortOrder: 1, ScoreID: &scoreID},
+		{ID: "ri-2", SortOrder: 2, BreakMin: &breakMin, CustomTitle: ""},
+	}
+	if err := mgr.SyncConcertFromServer(concertID, "Server Gala Name", "Hall B", "2026-05-01 20:00", "chk-c2", remoteItems, false, false); err != nil {
+		t.Fatalf("SyncConcertFromServer: %v", err)
+	}
+
+	concerts, err = mgr.GetConcerts()
+	if err != nil || len(concerts) != 1 {
+		t.Fatalf("GetConcerts after sync: %+v err=%v", concerts, err)
+	}
+	if concerts[0].Name != "Server Gala Name" {
+		t.Errorf("expected server Name updated, got %q", concerts[0].Name)
+	}
+	if concerts[0].LocalAlias != "Main Stage Gala" {
+		t.Errorf("expected LocalAlias preserved across server sync, got %q", concerts[0].LocalAlias)
+	}
+	if len(concerts[0].Items) != 2 || concerts[0].Items[1].CustomTitle != "Intermission" {
+		t.Errorf("expected CustomTitle 'Intermission' preserved across server sync, got %+v", concerts[0].Items)
+	}
+
+	// Soft delete
+	if err := mgr.MarkConcertDeleted(concertID); err != nil {
+		t.Fatalf("MarkConcertDeleted: %v", err)
+	}
+	active, _ := mgr.GetConcerts()
+	if len(active) != 0 {
+		t.Errorf("expected 0 active concerts after soft delete, got %d", len(active))
+	}
+	delIDs, _ := mgr.GetDeletedConcertIDs()
+	if len(delIDs) != 1 || delIDs[0] != concertID {
+		t.Errorf("expected soft-deleted concert ID in GetDeletedConcertIDs, got %+v", delIDs)
+	}
+}
+
+// TestDBManager_OnDeleteCascade verifies whether SQLite ON DELETE CASCADE is actually
+// enforced on concert_items when HardDeleteConcert removes the parent concert row.
+func TestDBManager_OnDeleteCascade(t *testing.T) {
+	mgr := openLocalTestDB(t)
+
+	breakMin := 10
+	concertID, err := mgr.AddConcert("Cascade Test", "Room 1", "18:00", []SetlistItem{
+		{BreakMin: &breakMin, CustomTitle: "Pause 1"},
+		{BreakMin: &breakMin, CustomTitle: "Pause 2"},
+	})
+	if err != nil {
+		t.Fatalf("AddConcert: %v", err)
+	}
+
+	var beforeCount int
+	if err := mgr.db.QueryRow("SELECT COUNT(*) FROM concert_items WHERE concert_id = ?", concertID).Scan(&beforeCount); err != nil {
+		t.Fatalf("count before delete: %v", err)
+	}
+	if beforeCount != 2 {
+		t.Fatalf("expected 2 concert_items before delete, got %d", beforeCount)
+	}
+
+	if err := mgr.HardDeleteConcert(concertID); err != nil {
+		t.Fatalf("HardDeleteConcert: %v", err)
+	}
+
+	var afterCount int
+	if err := mgr.db.QueryRow("SELECT COUNT(*) FROM concert_items WHERE concert_id = ?", concertID).Scan(&afterCount); err != nil {
+		t.Fatalf("count after delete: %v", err)
+	}
+	if afterCount != 0 {
+		t.Fatalf("ON DELETE CASCADE not enforced: %d orphaned rows remain in concert_items after HardDeleteConcert (likely missing PRAGMA foreign_keys = ON)", afterCount)
+	}
+}

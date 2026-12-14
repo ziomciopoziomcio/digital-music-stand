@@ -51,12 +51,12 @@ func GetLocalIP() string {
 	return localAddr.IP.String()
 }
 
-func (m *Manager) Start(port int) error {
+func (m *Manager) Handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 
 	subFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
-		return fmt.Errorf("failed to create sub filesystem: %w", err)
+		return nil, fmt.Errorf("failed to create sub filesystem: %w", err)
 	}
 
 	mux.Handle("/", http.FileServer(http.FS(subFS)))
@@ -65,10 +65,19 @@ func (m *Manager) Start(port int) error {
 	mux.HandleFunc("/api/status", m.handleStatus)
 	mux.HandleFunc("/api/upload", m.handleUpload)
 
+	return mux, nil
+}
+
+func (m *Manager) Start(port int) error {
+	handler, err := m.Handler()
+	if err != nil {
+		return err
+	}
+
 	addr := fmt.Sprintf("0.0.0.0:%d", port)
 
 	go func() {
-		if err := http.ListenAndServe(addr, mux); err != nil {
+		if err := http.ListenAndServe(addr, handler); err != nil {
 			fmt.Printf("WEB SERVER ERROR: %v\n", err)
 		}
 	}()
