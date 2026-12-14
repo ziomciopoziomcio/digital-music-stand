@@ -29,6 +29,7 @@ import (
 func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profilePath string, prefToken string, prefServer string, onScoresChanged func(), goBack func()) *fyne.Container {
 	contentWrapper := container.NewMax()
 	editMode := false
+	currentFolder := ""
 	var showLibrary func()
 	var updateGrid func()
 
@@ -268,22 +269,91 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 			dialog.ShowError(err, w)
 			scores = []localdb.Score{}
 		}
+		allFolders, _ := db.GetFolders()
 
 		grid := container.NewGridWrap(fyne.NewSize(160, 220))
-		query := strings.ToLower(searchEntry.Text)
+		query := strings.ToLower(strings.TrimSpace(searchEntry.Text))
+		isSearching := len(query) >= 3
+
+		if !isSearching {
+			for _, childPath := range localdb.ChildFolders(allFolders, currentFolder) {
+				folderPath := childPath
+				folderName := folderBasename(folderPath)
+				itemCount := countScoresInFolderTree(scores, folderPath)
+				countText := fmt.Sprintf("%d scores", itemCount)
+				if itemCount == 1 {
+					countText = "1 score"
+				}
+
+				folderTitle := widget.NewLabelWithStyle(folderName, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+				folderTitle.Wrapping = fyne.TextWrapWord
+				folderSubtitle := widget.NewLabelWithStyle(countText, fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+				folderCardContent := container.NewVBox(
+					container.NewCenter(widget.NewIcon(theme.FolderIcon())),
+					folderTitle,
+					folderSubtitle,
+				)
+				folderCard := widget.NewCard("", "", container.NewPadded(folderCardContent))
+
+				if editMode {
+					renameFolderBtn := NewTouchButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+						showRenameFolderDialog(w, db, folderPath, func() {
+							showLibrary()
+						})
+					})
+					deleteFolderBtn := NewTouchButtonWithIcon("", theme.DeleteIcon(), func() {
+						ShowConfirm("Delete Folder", fmt.Sprintf("Delete folder '%s'? Scores inside will be moved to the parent folder.", folderName), func(confirmed bool) {
+							if confirmed {
+								if err := db.DeleteFolder(folderPath); err != nil {
+									dialog.ShowError(err, w)
+									return
+								}
+								showLibrary()
+							}
+						}, w)
+					})
+					deleteFolderBtn.Importance = widget.DangerImportance
+					folderControls := container.NewGridWithColumns(2, renameFolderBtn, deleteFolderBtn)
+					grid.Add(container.NewBorder(nil, folderControls, nil, nil, folderCard))
+				} else {
+					openFolderBtn := NewTouchButton("", func() {
+						currentFolder = folderPath
+						showLibrary()
+					})
+					openFolderBtn.Importance = widget.LowImportance
+					grid.Add(container.NewMax(folderCard, openFolderBtn))
+				}
+			}
+		}
 
 		for _, s := range scores {
 			score := s
-			if len(query) >= 3 && !strings.Contains(strings.ToLower(score.DisplayTitle()), query) {
+			if isSearching {
+				if !strings.Contains(strings.ToLower(score.DisplayTitle()), query) {
+					continue
+				}
+			} else if score.Folder != currentFolder {
 				continue
 			}
 
 			titleLabel := widget.NewLabelWithStyle(score.DisplayTitle(), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 			titleLabel.Wrapping = fyne.TextWrapWord
-			card := widget.NewCard("", "", container.NewPadded(titleLabel))
+			var cardInner fyne.CanvasObject = titleLabel
+			if isSearching && score.Folder != "" {
+				folderBadge := widget.NewLabelWithStyle("Folder: "+score.Folder, fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+				folderBadge.Wrapping = fyne.TextWrapWord
+				cardInner = container.NewVBox(titleLabel, folderBadge)
+			}
+			card := widget.NewCard("", "", container.NewPadded(cardInner))
 
 			if editMode {
 				var editControls *fyne.Container
+				moveBtn := NewTouchButtonWithIcon("Move", theme.FolderIcon(), func() {
+					showMoveScoreDialog(w, db, score, func() {
+						updateGrid()
+					})
+				})
+
 				if score.IsOwner {
 					shareBtn := NewTouchButtonWithIcon("", theme.MailSendIcon(), func() {
 						ShowAccessDialog(w, app, "Share Score", score.Title, "Share", false, prefToken, prefServer, func(email *string, bandID *uint32, canEdit bool) error {
@@ -371,10 +441,13 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 					})
 					deleteBtn.Importance = widget.DangerImportance
 
-					editControls = container.NewGridWithColumns(2, shareBtn, revokeBtn, editTitleBtn, deleteBtn)
+					editControls = container.NewVBox(
+						container.NewGridWithColumns(2, shareBtn, revokeBtn, editTitleBtn, deleteBtn),
+						moveBtn,
+					)
 				} else {
 					readOnlyLabel := widget.NewLabelWithStyle("Shared with you", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
-					setAliasBtn := NewTouchButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+					setAliasBtn := NewTouchButtonWithIcon("Alias", theme.DocumentCreateIcon(), func() {
 						entry := NewAutoKeyboardEntry()
 						entry.SetText(score.DisplayTitle())
 						var d dialog.Dialog
@@ -408,7 +481,7 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 						d.Show()
 						w.Canvas().Focus(entry)
 					})
-					editControls = container.NewVBox(readOnlyLabel, setAliasBtn)
+					editControls = container.NewVBox(readOnlyLabel, container.NewGridWithColumns(2, setAliasBtn, moveBtn))
 				}
 
 				item := container.NewBorder(nil, editControls, nil, nil, card)
@@ -447,7 +520,7 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 				ext := filepath.Ext(title)
 				title = strings.TrimSuffix(title, ext)
 
-				_, err = db.AddScore(title, filePath)
+				_, err = db.AddScoreInFolder(title, filePath, currentFolder)
 				if err != nil {
 					dialog.ShowError(err, w)
 					return
@@ -461,7 +534,7 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 		addBtn.Importance = widget.HighImportance
 
 		batchAddBtn := NewTouchButtonWithIcon("Batch Import", theme.FolderOpenIcon(), func() {
-			showBatchImportDialog(w, db, func() {
+			showBatchImportDialog(w, db, currentFolder, func() {
 				onScoresChanged()
 				updateGrid()
 			})
@@ -484,7 +557,30 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 		searchContainer := container.NewPadded(searchEntry)
 		header := container.NewBorder(nil, nil, backToDashBtn, topControls, searchContainer)
 
-		view := container.NewBorder(header, nil, nil, nil, gridWrapper)
+		locText := "Location: Root"
+		if currentFolder != "" {
+			locText = "Location: Root / " + strings.ReplaceAll(currentFolder, "/", " / ")
+		}
+		locationLabel := widget.NewLabelWithStyle(locText, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+		newFolderBtn := NewTouchButtonWithIcon("New Folder", theme.FolderNewIcon(), func() {
+			showCreateFolderDialog(w, db, currentFolder, func() {
+				showLibrary()
+			})
+		})
+
+		var folderLeft fyne.CanvasObject = locationLabel
+		if currentFolder != "" {
+			upBtn := NewTouchButtonWithIcon("Up", theme.NavigateBackIcon(), func() {
+				currentFolder = localdb.ParentFolder(currentFolder)
+				showLibrary()
+			})
+			folderLeft = container.NewHBox(upBtn, locationLabel)
+		}
+		folderBar := container.NewPadded(container.NewBorder(nil, nil, folderLeft, newFolderBtn))
+
+		topSection := container.NewVBox(header, folderBar, widget.NewSeparator())
+		view := container.NewBorder(topSection, nil, nil, nil, gridWrapper)
 		contentWrapper.Objects = []fyne.CanvasObject{view}
 		contentWrapper.Refresh()
 	}
@@ -511,7 +607,7 @@ func scanPDFsInDir(dirPath string) ([]string, error) {
 	return pdfs, nil
 }
 
-func importPDFBatch(db *localdb.DBManager, paths []string) (int, []string) {
+func importPDFBatch(db *localdb.DBManager, paths []string, folder string) (int, []string) {
 	seen := make(map[string]bool, len(paths))
 	imported := 0
 	var failed []string
@@ -522,7 +618,7 @@ func importPDFBatch(db *localdb.DBManager, paths []string) (int, []string) {
 		seen[p] = true
 		base := filepath.Base(p)
 		title := strings.TrimSuffix(base, filepath.Ext(base))
-		if _, err := db.AddScore(title, p); err != nil {
+		if _, err := db.AddScoreInFolder(title, p, folder); err != nil {
 			failed = append(failed, base)
 			continue
 		}
@@ -531,17 +627,161 @@ func importPDFBatch(db *localdb.DBManager, paths []string) (int, []string) {
 	return imported, failed
 }
 
+func folderBasename(path string) string {
+	norm := localdb.NormalizeFolderPath(path)
+	if idx := strings.LastIndex(norm, "/"); idx >= 0 {
+		return norm[idx+1:]
+	}
+	return norm
+}
+
+func countScoresInFolderTree(scores []localdb.Score, folderPath string) int {
+	norm := localdb.NormalizeFolderPath(folderPath)
+	if norm == "" {
+		return len(scores)
+	}
+	count := 0
+	prefix := norm + "/"
+	for _, s := range scores {
+		if s.Folder == norm || strings.HasPrefix(s.Folder, prefix) {
+			count++
+		}
+	}
+	return count
+}
+
+func showCreateFolderDialog(w fyne.Window, db *localdb.DBManager, parentFolder string, onCreated func()) {
+	entry := NewAutoKeyboardEntry()
+	entry.SetPlaceHolder("Folder Name")
+
+	var d dialog.Dialog
+	content := container.NewVBox(
+		widget.NewLabel("New Folder Name:"),
+		entry,
+		container.NewHBox(
+			layout.NewSpacer(),
+			NewTouchButton("Cancel", func() { d.Hide() }),
+			NewTouchButton("Create", func() {
+				name := strings.TrimSpace(entry.Text)
+				if name == "" || strings.ContainsAny(name, "/\\") {
+					dialog.ShowInformation("Error", "Please enter a valid folder name.", w)
+					return
+				}
+				fullPath := name
+				if parentFolder != "" {
+					fullPath = parentFolder + "/" + name
+				}
+				if err := db.CreateFolder(fullPath); err != nil {
+					dialog.ShowError(err, w)
+					return
+				}
+				d.Hide()
+				if onCreated != nil {
+					onCreated()
+				}
+			}),
+		),
+	)
+	d = dialog.NewCustomWithoutButtons("New Folder", container.NewPadded(content), w)
+	d.Resize(fyne.NewSize(360, 190))
+	d.Show()
+	w.Canvas().Focus(entry)
+}
+
+func showRenameFolderDialog(w fyne.Window, db *localdb.DBManager, folderPath string, onRenamed func()) {
+	entry := NewAutoKeyboardEntry()
+	entry.SetText(folderBasename(folderPath))
+
+	var d dialog.Dialog
+	content := container.NewVBox(
+		widget.NewLabel("Folder Name:"),
+		entry,
+		container.NewHBox(
+			layout.NewSpacer(),
+			NewTouchButton("Cancel", func() { d.Hide() }),
+			NewTouchButton("Save", func() {
+				if err := db.RenameFolder(folderPath, entry.Text); err != nil {
+					dialog.ShowError(err, w)
+					return
+				}
+				d.Hide()
+				if onRenamed != nil {
+					onRenamed()
+				}
+			}),
+		),
+	)
+	d = dialog.NewCustomWithoutButtons("Rename Folder", container.NewPadded(content), w)
+	d.Resize(fyne.NewSize(360, 190))
+	d.Show()
+	w.Canvas().Focus(entry)
+}
+
+func showMoveScoreDialog(w fyne.Window, db *localdb.DBManager, score localdb.Score, onMoved func()) {
+	folders, err := db.GetFolders()
+	if err != nil {
+		dialog.ShowError(err, w)
+		return
+	}
+
+	const rootLabel = "Root (No Folder)"
+	options := make([]string, 0, len(folders)+1)
+	options = append(options, rootLabel)
+	options = append(options, folders...)
+
+	folderSelect := widget.NewSelect(options, nil)
+	if score.Folder == "" {
+		folderSelect.SetSelected(rootLabel)
+	} else {
+		folderSelect.SetSelected(score.Folder)
+	}
+
+	newFolderEntry := NewAutoKeyboardEntry()
+	newFolderEntry.SetPlaceHolder("Or enter new folder path (optional)")
+
+	form := container.NewVBox(
+		widget.NewLabel(fmt.Sprintf("Move '%s' to folder:", score.DisplayTitle())),
+		folderSelect,
+		widget.NewLabel("Or create/move to new folder:"),
+		newFolderEntry,
+	)
+
+	dialog.ShowCustomConfirm("Move Score", "Move", "Cancel", form, func(confirm bool) {
+		if !confirm {
+			return
+		}
+		target := ""
+		if custom := localdb.NormalizeFolderPath(newFolderEntry.Text); custom != "" {
+			target = custom
+		} else if folderSelect.Selected != rootLabel {
+			target = folderSelect.Selected
+		}
+		if err := db.MoveScoreToFolder(score.ID, target); err != nil {
+			dialog.ShowError(err, w)
+			return
+		}
+		if onMoved != nil {
+			onMoved()
+		}
+	}, w)
+}
+
 type queuedPDFItem struct {
 	path     string
 	selected bool
 }
 
-func showBatchImportDialog(w fyne.Window, db *localdb.DBManager, onImported func()) {
+func showBatchImportDialog(w fyne.Window, db *localdb.DBManager, targetFolder string, onImported func()) {
 	var queue []*queuedPDFItem
 	seen := make(map[string]bool)
 
+	destText := "Root"
+	if targetFolder != "" {
+		destText = targetFolder
+	}
+
 	listContainer := container.NewVBox()
-	countLabel := widget.NewLabel("No PDF files queued yet.")
+	countLabel := widget.NewLabel(fmt.Sprintf("Target folder: %s | No PDF files queued yet.", destText))
 
 	var d dialog.Dialog
 	var importBtn *TouchButton
@@ -575,9 +815,9 @@ func showBatchImportDialog(w fyne.Window, db *localdb.DBManager, onImported func
 			listContainer.Add(chk)
 		}
 		if len(queue) == 0 {
-			countLabel.SetText("No PDF files queued yet.")
+			countLabel.SetText(fmt.Sprintf("Target folder: %s | No PDF files queued yet.", destText))
 		} else {
-			countLabel.SetText(fmt.Sprintf("%d file(s) queued", len(queue)))
+			countLabel.SetText(fmt.Sprintf("Target folder: %s | %d file(s) queued", destText, len(queue)))
 		}
 		if importBtn != nil {
 			importBtn.SetText(fmt.Sprintf("Import Selected (%d)", selectedCount))
@@ -662,7 +902,7 @@ func showBatchImportDialog(w fyne.Window, db *localdb.DBManager, onImported func
 		if len(selectedPaths) == 0 {
 			return
 		}
-		imported, failed := importPDFBatch(db, selectedPaths)
+		imported, failed := importPDFBatch(db, selectedPaths, targetFolder)
 		if d != nil {
 			d.Hide()
 		}
