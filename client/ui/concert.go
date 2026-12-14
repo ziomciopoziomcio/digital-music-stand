@@ -29,6 +29,44 @@ import (
 	"github.com/ziomciopoziomcio/digital-music-stand/contracts/gen/syncpb"
 )
 
+type setlistHighlightState struct {
+	mu      sync.Mutex
+	buttons []*TouchButton
+}
+
+func (s *setlistHighlightState) attach(buttons []*TouchButton, activeIdx int) {
+	s.mu.Lock()
+	s.buttons = append([]*TouchButton(nil), buttons...)
+	s.mu.Unlock()
+	s.updateActive(activeIdx)
+}
+
+func (s *setlistHighlightState) updateActive(activeIdx int) {
+	s.mu.Lock()
+	buttons := append([]*TouchButton(nil), s.buttons...)
+	s.mu.Unlock()
+
+	for i, btn := range buttons {
+		if btn == nil {
+			continue
+		}
+		if i == activeIdx {
+			btn.Importance = widget.HighImportance
+			btn.SetIcon(theme.MediaPlayIcon())
+		} else {
+			btn.Importance = widget.MediumImportance
+			btn.SetIcon(nil)
+		}
+		btn.Refresh()
+	}
+}
+
+func (s *setlistHighlightState) detach() {
+	s.mu.Lock()
+	s.buttons = nil
+	s.mu.Unlock()
+}
+
 func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remoteServer *remote.Server, goBack func(), openSetup func(editingConcert *localdb.Concert), onDeleteConcert func(), forceSync func(), showLockScreen func(), verifyPin func(string) bool, prefToken string, prefServer string, profilePath string) *fyne.Container {
 	contentWrapper := container.NewMax()
 	var showConcertList func()
@@ -292,6 +330,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		var currentPdfMgr *pdf.Manager
 		var viewerSize fyne.Size
 		var activeTimerStopChan chan struct{}
+		setlistHighlight := &setlistHighlightState{}
 
 		formatTimerText := func(sec int) string {
 			if sec < 0 {
@@ -1134,6 +1173,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 
 		loadCurrentSong = func(startAtEnd bool) {
 			stopCurrentTimer()
+			setlistHighlight.updateActive(currentSongIdx)
 			if metroAudio != nil {
 				metroAudio.Stop()
 			}
@@ -1420,6 +1460,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		var setlistDialog dialog.Dialog
 		setlistBtn := NewTouchButtonWithIcon("Setlist", theme.ListIcon(), func() {
 			var items []fyne.CanvasObject
+			var buttons []*TouchButton
 			for i, title := range setlistTitles {
 				idx := i
 				btn := NewTouchButton(fmt.Sprintf("%d. %s", idx+1, title), func() {
@@ -1434,14 +1475,15 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 						setlistDialog.Hide()
 					}
 				})
-				if idx == currentSongIdx {
-					btn.Importance = widget.HighImportance
-					btn.SetIcon(theme.MediaPlayIcon())
-				}
+				buttons = append(buttons, btn)
 				items = append(items, btn)
 			}
+			setlistHighlight.attach(buttons, currentSongIdx)
 			scroll := container.NewVScroll(container.NewVBox(items...))
 			setlistDialog = dialog.NewCustom("Concert Setlist", "Close", scroll, w)
+			setlistDialog.SetOnClosed(func() {
+				setlistHighlight.detach()
+			})
 
 			winSize := w.Canvas().Size()
 			targetWidth := float32(350)
