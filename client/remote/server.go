@@ -89,15 +89,18 @@ func NewServer(port int, db *localdb.DBManager, profileName string) *Server {
 	}
 }
 
-func (s *Server) Start() {
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", s.handleState)
 	mux.HandleFunc("/api/command", s.handleCommand)
 	mux.HandleFunc("/api/scores", s.handleScores)
 	mux.HandleFunc("/api/render", s.handleRender)
 	mux.HandleFunc("/api/pair", s.handlePair)
+	return mux
+}
 
-	s.server = &http.Server{Addr: fmt.Sprintf("0.0.0.0:%d", s.port), Handler: mux}
+func (s *Server) Start() {
+	s.server = &http.Server{Addr: fmt.Sprintf("0.0.0.0:%d", s.port), Handler: s.Handler()}
 
 	go s.server.ListenAndServe()
 	go s.startUDPDiscovery()
@@ -142,6 +145,30 @@ func (s *Server) p2pBroadcastLoop() {
 	}
 }
 
+func (s *Server) handleP2PPacket(raw string, localIP string) bool {
+	parts := strings.Split(raw, "|")
+	if len(parts) == 4 && parts[0] == "DMS_P2P" {
+		cid := parts[1]
+		ip := parts[2]
+		port, _ := strconv.Atoi(parts[3])
+
+		if ip == localIP {
+			return false
+		}
+
+		s.mu.Lock()
+		s.peers[cid] = PeerInfo{
+			IP:        ip,
+			Port:      port,
+			ConcertID: cid,
+			LastSeen:  time.Now(),
+		}
+		s.mu.Unlock()
+		return true
+	}
+	return false
+}
+
 func (s *Server) p2pListenLoop() {
 	addr, _ := net.ResolveUDPAddr("udp4", ":8091")
 	conn, err := net.ListenUDP("udp4", addr)
@@ -154,25 +181,7 @@ func (s *Server) p2pListenLoop() {
 	for {
 		n, _, err := conn.ReadFromUDP(buf)
 		if err == nil {
-			parts := strings.Split(string(buf[:n]), "|")
-			if len(parts) == 4 && parts[0] == "DMS_P2P" {
-				cid := parts[1]
-				ip := parts[2]
-				port, _ := strconv.Atoi(parts[3])
-
-				if ip == webserver.GetLocalIP() {
-					continue
-				}
-
-				s.mu.Lock()
-				s.peers[cid] = PeerInfo{
-					IP:        ip,
-					Port:      port,
-					ConcertID: cid,
-					LastSeen:  time.Now(),
-				}
-				s.mu.Unlock()
-			}
+			s.handleP2PPacket(string(buf[:n]), webserver.GetLocalIP())
 		}
 	}
 }
@@ -396,6 +405,20 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) serveUDPDiscovery(conn *net.UDPConn) {
+	buf := make([]byte, 1024)
+	for {
+		n, remoteAddr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if string(buf[:n]) == "DMS_DISCOVER" {
+			payload := fmt.Sprintf("%s|%s", s.GetPIN(), s.ProfileName)
+			_, _ = conn.WriteToUDP([]byte(payload), remoteAddr)
+		}
+	}
+}
+
 func (s *Server) startUDPDiscovery() {
 	addr, err := net.ResolveUDPAddr("udp4", ":8090")
 	if err != nil {
@@ -407,12 +430,5 @@ func (s *Server) startUDPDiscovery() {
 	}
 	defer conn.Close()
 
-	buf := make([]byte, 1024)
-	for {
-		n, remoteAddr, err := conn.ReadFromUDP(buf)
-		if err == nil && string(buf[:n]) == "DMS_DISCOVER" {
-			payload := fmt.Sprintf("%s|%s", s.GetPIN(), s.ProfileName)
-			conn.WriteToUDP([]byte(payload), remoteAddr)
-		}
-	}
+	s.serveUDPDiscovery(conn)
 }
