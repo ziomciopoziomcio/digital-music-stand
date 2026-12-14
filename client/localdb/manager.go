@@ -135,6 +135,13 @@ func NewDBManager(dbPath string) (*DBManager, error) {
 	return DBM, nil
 }
 
+func (m *DBManager) Close() error {
+	if m.db != nil {
+		return m.db.Close()
+	}
+	return nil
+}
+
 func (m *DBManager) GetScores() ([]Score, error) {
 	rows, err := m.db.Query("SELECT id, title, file_path, checksum, is_owner, local_alias FROM scores WHERE is_deleted = 0 ORDER BY title")
 	if err != nil {

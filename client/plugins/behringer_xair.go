@@ -11,7 +11,15 @@ import (
 type BehringerXAirPlugin struct {
 	UnimplementedMixerPlugin
 	ip        string
+	port      int
 	connected bool
+}
+
+func (p *BehringerXAirPlugin) targetPort() int {
+	if p.port <= 0 {
+		return 10024
+	}
+	return p.port
 }
 
 func init() {
@@ -26,7 +34,7 @@ func (p *BehringerXAirPlugin) sendOSC(address string, arg interface{}) error {
 	if !p.connected {
 		return fmt.Errorf("not connected")
 	}
-	client := osc.NewClient(p.ip, 10024)
+	client := osc.NewClient(p.ip, p.targetPort())
 	msg := osc.NewMessage(address)
 
 	if arg != nil {
@@ -49,7 +57,7 @@ func (p *BehringerXAirPlugin) queryOSC(address string) (*osc.Message, error) {
 		return nil, fmt.Errorf("not connected")
 	}
 
-	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:10024", p.ip))
+	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", p.ip, p.targetPort()))
 	if err != nil {
 		return nil, err
 	}

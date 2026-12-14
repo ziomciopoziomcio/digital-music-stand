@@ -65,7 +65,7 @@ func (s *AdminServer) basicAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *AdminServer) Start() error {
+func (s *AdminServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/admin", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +126,11 @@ func (s *AdminServer) Start() error {
 		w.WriteHeader(http.StatusOK)
 	}))
 
+	return mux
+}
+
+func (s *AdminServer) Start() error {
 	addr := fmt.Sprintf(":%d", s.port)
 	fmt.Printf("Admin Web Panel listening on http://localhost%s/admin\n", addr)
-	return http.ListenAndServe(addr, mux)
+	return http.ListenAndServe(addr, s.Handler())
 }
