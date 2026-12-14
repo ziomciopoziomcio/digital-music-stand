@@ -117,6 +117,18 @@ func (s *Server) GetGRPCPort() int {
 	return s.grpcPort
 }
 
+func (s *Server) SetProfileName(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ProfileName = name
+}
+
+func (s *Server) GetProfileName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ProfileName
+}
+
 func (s *Server) Start() {
 	s.mu.Lock()
 	s.server = &http.Server{Addr: fmt.Sprintf("0.0.0.0:%d", s.port), Handler: s.Handler()}
@@ -571,7 +583,7 @@ func (s *Server) serveUDPDiscovery(conn *net.UDPConn) {
 			return
 		}
 		if string(buf[:n]) == "DMS_DISCOVER" {
-			payload := fmt.Sprintf("%s|%s", s.GetPIN(), s.ProfileName)
+			payload := fmt.Sprintf("%s|%s", s.GetPIN(), s.GetProfileName())
 			_, _ = conn.WriteToUDP([]byte(payload), remoteAddr)
 		}
 	}

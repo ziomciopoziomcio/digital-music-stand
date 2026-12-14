@@ -22,7 +22,7 @@ import (
 	"github.com/ziomciopoziomcio/digital-music-stand/client/updater"
 )
 
-func BuildSettings(w fyne.Window, app fyne.App, currentVersion string, onClose func(), netMgr system.NetworkManager, pwrMgr system.PowerManager, medMgr system.MediaManager, devMgr system.DeviceManager, pm *profiles.Manager, profileID string) *fyne.Container {
+func BuildSettings(w fyne.Window, app fyne.App, currentVersion string, onClose func(), netMgr system.NetworkManager, pwrMgr system.PowerManager, medMgr system.MediaManager, devMgr system.DeviceManager, pm *profiles.Manager, profileID string, onProfileRenamed func(newName string), onProfileDeleted func()) *fyne.Container {
 	contentWrapper := container.NewMax()
 
 	var showCategories func()
@@ -44,6 +44,64 @@ func BuildSettings(w fyne.Window, app fyne.App, currentVersion string, onClose f
 	}
 
 	buildSecurityView := func() fyne.CanvasObject {
+		currentName := "Unknown"
+		if prof, err := pm.GetProfile(profileID); err == nil {
+			currentName = prof.Name
+		}
+
+		profileNameLabel := widget.NewLabelWithStyle(fmt.Sprintf("Profile Name: %s", currentName), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+		renameProfileBtn := NewTouchButtonWithIcon("Rename Profile", theme.DocumentCreateIcon(), func() {
+			prof, err := pm.GetProfile(profileID)
+			if err != nil {
+				dialog.ShowError(err, w)
+				return
+			}
+			showRenameProfileDialog(w, pm, prof, func(newName string) {
+				profileNameLabel.SetText(fmt.Sprintf("Profile Name: %s", newName))
+				if onProfileRenamed != nil {
+					onProfileRenamed(newName)
+				}
+			})
+		})
+		renameProfileBtn.Importance = widget.HighImportance
+
+		deleteProfileBtn := NewTouchButtonWithIcon("Delete Profile", theme.DeleteIcon(), func() {
+			prof, err := pm.GetProfile(profileID)
+			if err != nil {
+				dialog.ShowError(err, w)
+				return
+			}
+			triggerDelete := func() {
+				showDeleteProfileConfirm(w, prof.Name, func() {
+					if onProfileDeleted != nil {
+						onProfileDeleted()
+					}
+				})
+			}
+
+			if pm.CheckIfHasPin(profileID) {
+				pinCheckEntry := NewAutoKeyboardPasswordEntry()
+				pinCheckEntry.SetPlaceHolder("Enter current PIN")
+				dialog.ShowCustomConfirm("Verify PIN", "Continue", "Cancel", container.NewVBox(
+					widget.NewLabel("Enter this profile's PIN to delete it:"),
+					pinCheckEntry,
+				), func(confirm bool) {
+					if !confirm {
+						return
+					}
+					if !pm.VerifyPin(profileID, pinCheckEntry.Text) {
+						dialog.ShowInformation("Error", "Invalid PIN.", w)
+						return
+					}
+					triggerDelete()
+				}, w)
+			} else {
+				triggerDelete()
+			}
+		})
+		deleteProfileBtn.Importance = widget.DangerImportance
+
 		pinEntry := NewAutoKeyboardPasswordEntry()
 		pinEntry.SetPlaceHolder("Enter PIN (numbers only)")
 
@@ -81,13 +139,17 @@ func BuildSettings(w fyne.Window, app fyne.App, currentVersion string, onClose f
 		})
 		clearPinBtn.Importance = widget.DangerImportance
 
-		return container.NewVBox(
-			statusLabel,
+		return container.NewVScroll(container.NewVBox(
+			widget.NewLabelWithStyle("Local Profile", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			profileNameLabel,
+			container.NewHBox(renameProfileBtn, deleteProfileBtn),
 			widget.NewSeparator(),
+			widget.NewLabelWithStyle("PIN Protection", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			statusLabel,
 			widget.NewLabel("New PIN Code:"),
 			pinEntry,
 			container.NewHBox(savePinBtn, clearPinBtn),
-		)
+		))
 	}
 
 	buildNetworkView := func() fyne.CanvasObject {
@@ -584,7 +646,7 @@ func BuildSettings(w fyne.Window, app fyne.App, currentVersion string, onClose f
 		mediaBtn := NewTouchButtonWithIcon("Display & Audio", theme.ColorPaletteIcon(), func() { showDetail("Display & Audio", buildMediaView()) })
 		powerBtn := NewTouchButtonWithIcon("Power", theme.InfoIcon(), func() { showDetail("Power Management", buildPowerView()) })
 		sysBtn := NewTouchButtonWithIcon("System", theme.SettingsIcon(), func() { showDetail("System Controls", buildSystemView()) })
-		secBtn := NewTouchButtonWithIcon("Security & PIN", theme.VisibilityOffIcon(), func() { showDetail("Security Settings", buildSecurityView()) })
+		secBtn := NewTouchButtonWithIcon("Profile & Security", theme.VisibilityOffIcon(), func() { showDetail("Profile & Security", buildSecurityView()) })
 		apprBtn := NewTouchButtonWithIcon("Appearance", theme.ColorPaletteIcon(), func() { showDetail("Appearance Settings", buildAppearanceView()) })
 		updBtn := NewTouchButtonWithIcon("Update App", theme.DownloadIcon(), func() { showDetail("Application Update", buildUpdateView()) })
 		mixerBtn := NewTouchButtonWithIcon("Stage Mixer", theme.VolumeUpIcon(), func() { showDetail("Mixer Configuration", buildMixerView()) })

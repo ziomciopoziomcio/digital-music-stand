@@ -164,10 +164,32 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 		return hasCredentials() && isServerOnline
 	}
 
-	onSwitchProfile := func() {
+	cleanupSessionResources := func() {
 		cancelSession()
+		if m := plugins.GetActiveMixer(); m != nil {
+			m.Disconnect()
+			plugins.SetActiveMixer(nil)
+		}
+		_ = wsMgr.Stop()
 		remoteServer.Stop()
 		_ = dbMgr.Close()
+	}
+
+	onSwitchProfile := func() {
+		cleanupSessionResources()
+		ui.ApplyAppTheme(myApp, "blue")
+		ui.ShowProfileSelector(myWindow, myApp, pm, func(newProfileID string) {
+			launchProfileSession(myWindow, myApp, pm, newProfileID)
+		})
+	}
+
+	onDeleteActiveProfile := func() {
+		cleanupSessionResources()
+		if err := pm.DeleteProfile(profileID); err != nil {
+			dialog.ShowError(fmt.Errorf("failed to delete profile: %w", err), myWindow)
+		} else {
+			ui.ClearProfilePreferences(myApp, profileID)
+		}
 		ui.ApplyAppTheme(myApp, "blue")
 		ui.ShowProfileSelector(myWindow, myApp, pm, func(newProfileID string) {
 			launchProfileSession(myWindow, myApp, pm, newProfileID)
@@ -360,7 +382,22 @@ func launchProfileSession(myWindow fyne.Window, myApp fyne.App, pm *profiles.Man
 
 	showSettings = func() {
 		currentView = "settings"
-		settingsView := ui.BuildSettings(myWindow, myApp, AppVersion, showDashboard, netMgr, pwrMgr, medMgr, devMgr, pm, profileID)
+		settingsView := ui.BuildSettings(
+			myWindow,
+			myApp,
+			AppVersion,
+			showDashboard,
+			netMgr,
+			pwrMgr,
+			medMgr,
+			devMgr,
+			pm,
+			profileID,
+			func(newName string) {
+				remoteServer.SetProfileName(newName)
+			},
+			onDeleteActiveProfile,
+		)
 		mainWrapper.Objects = []fyne.CanvasObject{settingsView}
 		mainWrapper.Refresh()
 	}
