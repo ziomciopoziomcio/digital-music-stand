@@ -167,7 +167,41 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 			pageLabel.SetText(fmt.Sprintf("Page %d / %d", currentPage+1, totalPages))
 		}
 
-		prevBtn := NewTouchButtonWithIcon("PREV\nPAGE", theme.NavigateBackIcon(), func() {
+		var prevBtn, nextBtn *TouchButton
+		var pageLock *PageSwitchLock
+
+		pageLockBadge := NewTouchButtonWithIcon("Pages Locked", theme.VisibilityOffIcon(), func() {
+			if pageLock != nil {
+				pageLock.SetLocked(false)
+			}
+		})
+		pageLockBadge.Importance = widget.WarningImportance
+		pageLockBadge.Hide()
+
+		pageLock = NewPageSwitchLock(func(locked bool) {
+			if locked {
+				if prevBtn != nil {
+					prevBtn.Disable()
+				}
+				if nextBtn != nil {
+					nextBtn.Disable()
+				}
+				pageLockBadge.Show()
+			} else {
+				if prevBtn != nil {
+					prevBtn.Enable()
+				}
+				if nextBtn != nil {
+					nextBtn.Enable()
+				}
+				pageLockBadge.Hide()
+			}
+		})
+
+		prevBtn = NewTouchButtonWithIcon("PREV\nPAGE", theme.NavigateBackIcon(), func() {
+			if pageLock.Locked() {
+				return
+			}
 			if currentPage > 0 {
 				currentPage -= currentPagesToShow
 				if currentPage < 0 {
@@ -178,7 +212,10 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 		})
 		prevBtn.Importance = widget.HighImportance
 
-		nextBtn := NewTouchButtonWithIcon("NEXT\nPAGE", theme.NavigateNextIcon(), func() {
+		nextBtn = NewTouchButtonWithIcon("NEXT\nPAGE", theme.NavigateNextIcon(), func() {
+			if pageLock.Locked() {
+				return
+			}
 			if currentPage+currentPagesToShow < totalPages {
 				currentPage += currentPagesToShow
 				renderPages(currentPagesToShow)
@@ -210,7 +247,8 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 		titleLabel := widget.NewLabelWithStyle(score.DisplayTitle(), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 
 		topBarControls := container.NewHBox(exitBtn, widget.NewLabel("  "), recIndicatorContainer, widget.NewLabel(" "), metroIndicatorContainer)
-		topBar := container.NewBorder(nil, nil, topBarControls, nil, titleLabel, NewClockWidget())
+		topBarRight := container.NewHBox(pageLockBadge, NewClockWidget())
+		topBar := container.NewBorder(nil, nil, topBarControls, topBarRight, titleLabel)
 
 		toolsBtn := NewTouchButtonWithIcon("Tools", theme.SettingsIcon(), func() {
 			ShowToolsMenu(w, app, metroAudio, recorderAudio, nil, db, score.ID, score.Title, profilePath, func(cb func(bool)) {
@@ -232,6 +270,9 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 			}
 		})
 		viewer.Content.Objects = []fyne.CanvasObject{pdfContainer}
+		viewer.SetOnDoubleTap(func() {
+			pageLock.Toggle()
+		})
 
 		overlay, stopper := NewGazeOverlay(w, app, func() {
 			if prevBtn != nil && !prevBtn.Disabled() {
@@ -242,7 +283,7 @@ func BuildPracticeMode(w fyne.Window, app fyne.App, db *localdb.DBManager, profi
 				nextBtn.OnTapped()
 			}
 		}, func() bool {
-			return false
+			return pageLock.Locked()
 		})
 		stopGaze = stopper
 

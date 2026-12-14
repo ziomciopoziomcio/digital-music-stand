@@ -457,23 +457,27 @@ func BuildSettings(w fyne.Window, app fyne.App, currentVersion string, onClose f
 
 				ShowConfirm("Update Available", fmt.Sprintf("Version %s is available. Do you want to download and restart now?", newVer), func(confirm bool) {
 					if confirm {
+						statusText := widget.NewLabel("Downloading and preparing update...")
 						downloadContent := container.NewVBox(
-							widget.NewLabel("Downloading and applying update..."),
+							statusText,
 							widget.NewProgressBarInfinite(),
 						)
-						progressDialog := dialog.NewCustomWithoutButtons("Downloading Update", container.NewPadded(downloadContent), w)
+						progressDialog := dialog.NewCustomWithoutButtons("Updating", container.NewPadded(downloadContent), w)
 						progressDialog.Show()
 
 						go func() {
 							err := updater.DoUpdate(downloadURL)
-							progressDialog.Hide()
-
 							if err != nil {
+								progressDialog.Hide()
 								dialog.ShowError(fmt.Errorf("update failed: %v", err), w)
 								return
 							}
 
-							dialog.ShowInformation("Success", "Update installed. Please close and restart the application.", w)
+							statusText.SetText("Update ready. Restarting application...")
+							time.AfterFunc(250*time.Millisecond, func() {
+								progressDialog.Hide()
+								app.Quit()
+							})
 						}()
 					}
 				}, w)

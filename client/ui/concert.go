@@ -1433,7 +1433,51 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		})
 		exitConcertBtn.Importance = widget.DangerImportance
 
+		var pageLock *PageSwitchLock
+		pageLockBadge := NewTouchButtonWithIcon("Pages Locked", theme.VisibilityOffIcon(), func() {
+			if pageLock != nil {
+				pageLock.SetLocked(false)
+			}
+		})
+		pageLockBadge.Importance = widget.WarningImportance
+		pageLockBadge.Hide()
+
+		pageLock = NewPageSwitchLock(func(locked bool) {
+			if locked {
+				if prevPageBtn != nil {
+					prevPageBtn.Disable()
+				}
+				if nextPageBtn != nil {
+					nextPageBtn.Disable()
+				}
+				if prevSongBtn != nil {
+					prevSongBtn.Disable()
+				}
+				if nextSongBtn != nil {
+					nextSongBtn.Disable()
+				}
+				pageLockBadge.Show()
+			} else {
+				if prevPageBtn != nil {
+					prevPageBtn.Enable()
+				}
+				if nextPageBtn != nil {
+					nextPageBtn.Enable()
+				}
+				if prevSongBtn != nil {
+					prevSongBtn.Enable()
+				}
+				if nextSongBtn != nil {
+					nextSongBtn.Enable()
+				}
+				pageLockBadge.Hide()
+			}
+		})
+
 		prevSongBtn = NewTouchButtonWithIcon("Prev Item", theme.MediaSkipPreviousIcon(), func() {
+			if pageLock.Locked() {
+				return
+			}
 			if !isLeader {
 				autoFollow = false
 			}
@@ -1446,6 +1490,9 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		})
 
 		nextSongBtn = NewTouchButtonWithIcon("Next Item", theme.MediaSkipNextIcon(), func() {
+			if pageLock.Locked() {
+				return
+			}
 			if !isLeader {
 				autoFollow = false
 			}
@@ -1523,6 +1570,9 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		})
 
 		prevPageBtn = NewTouchButtonWithIcon("PREV\nPAGE", theme.NavigateBackIcon(), func() {
+			if pageLock.Locked() {
+				return
+			}
 			if !isLeader {
 				autoFollow = false
 			}
@@ -1542,6 +1592,9 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		prevPageBtn.Importance = widget.HighImportance
 
 		nextPageBtn = NewTouchButtonWithIcon("NEXT\nPAGE", theme.NavigateNextIcon(), func() {
+			if pageLock.Locked() {
+				return
+			}
 			if !isLeader {
 				autoFollow = false
 			}
@@ -1564,6 +1617,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 		)
 
 		topRightControls := container.NewHBox(
+			pageLockBadge,
 			topSyncControls,
 			widget.NewSeparator(),
 			metroIndicatorContainer,
@@ -1581,6 +1635,9 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 			renderPage()
 		})
 		viewer.Content.Objects = []fyne.CanvasObject{pdfContainer}
+		viewer.SetOnDoubleTap(func() {
+			pageLock.Toggle()
+		})
 
 		overlay, stopper := NewGazeOverlay(w, app, func() {
 			if prevPageBtn != nil && !prevPageBtn.Disabled() {
@@ -1591,7 +1648,7 @@ func BuildConcertMode(w fyne.Window, app fyne.App, db *localdb.DBManager, remote
 				nextPageBtn.OnTapped()
 			}
 		}, func() bool {
-			return isLocked
+			return isLocked || pageLock.Locked()
 		})
 		stopGaze = stopper
 
