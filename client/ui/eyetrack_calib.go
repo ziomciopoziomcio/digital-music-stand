@@ -25,7 +25,8 @@ func ShowEyetrackCalibration(w fyne.Window, app fyne.App) {
 
 	calibTracker := eyetrack.GetTracker()
 	stopChan := make(chan struct{})
-	var latestX float64
+	var latestMu sync.Mutex
+	latestX := 0.5
 
 	imgCanvas := canvas.NewImageFromResource(nil)
 	imgCanvas.FillMode = canvas.ImageFillContain
@@ -38,7 +39,11 @@ func ShowEyetrackCalibration(w fyne.Window, app fyne.App) {
 				calibTracker.Stop()
 				return
 			case pt := <-calibTracker.GazeChan:
-				latestX = pt.X
+				if pt.IsFaceFrontal(eyetrack.DefaultMaxHeadYaw) {
+					latestMu.Lock()
+					latestX = pt.X
+					latestMu.Unlock()
+				}
 				if pt.Frame != "" {
 					data, err := base64.StdEncoding.DecodeString(pt.Frame)
 					if err == nil {
@@ -84,7 +89,10 @@ func ShowEyetrackCalibration(w fyne.Window, app fyne.App) {
 	var step2, step3 *fyne.Container
 
 	btnNext := NewTouchButton("NEXT", func() {
-		app.Preferences().SetFloat("eyetrack_min_x", latestX)
+		latestMu.Lock()
+		x := latestX
+		latestMu.Unlock()
+		app.Preferences().SetFloat("eyetrack_min_x", x)
 		w.SetContent(step3)
 	})
 	btnCancel2 := NewTouchButton("Cancel", cleanup)
@@ -100,7 +108,10 @@ func ShowEyetrackCalibration(w fyne.Window, app fyne.App) {
 	step2 = container.NewPadded(container.NewBorder(nil, nil, leftEdge, nil, centerPanel2))
 
 	btnFinish := NewTouchButton("FINISH", func() {
-		app.Preferences().SetFloat("eyetrack_max_x", latestX)
+		latestMu.Lock()
+		x := latestX
+		latestMu.Unlock()
+		app.Preferences().SetFloat("eyetrack_max_x", x)
 		cleanup()
 	})
 	btnCancel3 := NewTouchButton("Cancel", cleanup)

@@ -14,14 +14,19 @@ import (
 const (
 	defaultDwellDuration    = 3000 * time.Millisecond
 	defaultCooldownDuration = 1000 * time.Millisecond
+	defaultDropoutGrace     = 350 * time.Millisecond
+	defaultMaxHeadYaw       = eyetrack.DefaultMaxHeadYaw
 )
 
 type gazeStateMachine struct {
 	requiredDwellTime time.Duration
 	cooldownDuration  time.Duration
+	dropoutGrace      time.Duration
+	maxHeadYaw        float64
 	currentTarget     string
 	gazeStart         time.Time
 	cooldownUntil     time.Time
+	lastValidFrame    time.Time
 	lastNormX         float64
 }
 
@@ -29,6 +34,8 @@ func newGazeStateMachine() *gazeStateMachine {
 	return &gazeStateMachine{
 		requiredDwellTime: defaultDwellDuration,
 		cooldownDuration:  defaultCooldownDuration,
+		dropoutGrace:      defaultDropoutGrace,
+		maxHeadYaw:        defaultMaxHeadYaw,
 	}
 }
 
@@ -36,12 +43,46 @@ func (g *gazeStateMachine) step(point eyetrack.GazePoint, now time.Time, enabled
 	if !enabled || locked {
 		g.currentTarget = ""
 		g.gazeStart = time.Time{}
+		g.lastValidFrame = time.Time{}
 		return "", 0, ""
 	}
 
 	if maxX <= minX {
 		maxX = minX + 0.1
 	}
+
+	if !g.cooldownUntil.IsZero() && now.Before(g.cooldownUntil) {
+		g.currentTarget = ""
+		g.lastValidFrame = time.Time{}
+		return "", 0, ""
+	}
+	g.cooldownUntil = time.Time{}
+
+	if !point.IsFaceDetected() {
+		if g.currentTarget != "" && !g.lastValidFrame.IsZero() && now.Sub(g.lastValidFrame) <= g.dropoutGrace {
+			heldElapsed := g.lastValidFrame.Sub(g.gazeStart)
+			heldProg := float64(heldElapsed) / float64(g.requiredDwellTime)
+			if heldProg >= 1 {
+				heldProg = 0.99
+			}
+			if heldProg < 0 {
+				heldProg = 0
+			}
+			return g.currentTarget, heldProg, ""
+		}
+		g.currentTarget = ""
+		g.gazeStart = time.Time{}
+		return "", 0, ""
+	}
+
+	if !point.IsFaceFrontal(g.maxHeadYaw) {
+		g.currentTarget = ""
+		g.gazeStart = time.Time{}
+		g.lastValidFrame = time.Time{}
+		return "", 0, ""
+	}
+
+	g.lastValidFrame = now
 
 	normX := (point.X - minX) / (maxX - minX)
 	if normX < 0 {
@@ -51,12 +92,6 @@ func (g *gazeStateMachine) step(point eyetrack.GazePoint, now time.Time, enabled
 		normX = 1
 	}
 	g.lastNormX = normX
-
-	if !g.cooldownUntil.IsZero() && now.Before(g.cooldownUntil) {
-		g.currentTarget = ""
-		return "", 0, ""
-	}
-	g.cooldownUntil = time.Time{}
 
 	newTarget := ""
 	if normX < 0.20 {
@@ -105,6 +140,16 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 	stopChan := make(chan struct{})
 
 	go func() {
+		syncTracker := func() {
+			if app.Preferences().BoolWithFallback("eyetrack_enabled", false) {
+				camID := app.Preferences().IntWithFallback("eyetrack_camera", 0)
+				_ = tracker.Start(camID, false)
+			} else {
+				tracker.Stop()
+			}
+		}
+		syncTracker()
+
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -113,12 +158,7 @@ func NewGazeOverlay(w fyne.Window, app fyne.App, onPrev, onNext func(), isLocked
 				tracker.Stop()
 				return
 			case <-ticker.C:
-				if app.Preferences().BoolWithFallback("eyetrack_enabled", false) {
-					camID := app.Preferences().IntWithFallback("eyetrack_camera", 0)
-					_ = tracker.Start(camID, false)
-				} else {
-					tracker.Stop()
-				}
+				syncTracker()
 			}
 		}
 	}()

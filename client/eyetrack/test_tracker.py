@@ -94,6 +94,94 @@ class TestEMAFilterAndNormalization(unittest.TestCase):
             finally:
                 os.chdir(cwd_before)
 
+    def test_estimate_head_yaw_and_frontal_gate(self):
+        self.assertIsNone(tracker.estimate_head_yaw(100, 100, 100))
+        self.assertIsNone(tracker.estimate_head_yaw(100, 120, 120))
+        self.assertFalse(tracker.is_face_frontal(None))
+
+        # Centered face: nose midway between cheeks 220..420
+        yaw_center = tracker.estimate_head_yaw(320, 220, 420)
+        self.assertAlmostEqual(yaw_center, 0.0, places=6)
+        self.assertTrue(tracker.is_face_frontal(yaw_center))
+
+        # Small natural shift stays frontal (yaw = 0.25 <= 0.35)
+        yaw_slight = tracker.estimate_head_yaw(345, 220, 420)
+        self.assertAlmostEqual(yaw_slight, 0.25, places=6)
+        self.assertTrue(tracker.is_face_frontal(yaw_slight))
+
+        # Sideways head turn left/right exceeds max_head_yaw gate
+        yaw_right = tracker.estimate_head_yaw(380, 220, 420)
+        yaw_left = tracker.estimate_head_yaw(250, 220, 420)
+        self.assertAlmostEqual(yaw_right, 0.60, places=6)
+        self.assertAlmostEqual(yaw_left, -0.70, places=6)
+        self.assertFalse(tracker.is_face_frontal(yaw_right))
+        self.assertFalse(tracker.is_face_frontal(yaw_left))
+
+    def test_normalize_binocular_gaze_offscreen_and_fallback(self):
+        # Centered irises inside [100..140] and [200..240]
+        coords = tracker.normalize_binocular_gaze(120, 220, 240, 240, 100, 140, 200, 240, 480)
+        self.assertIsNotNone(coords)
+        self.assertAlmostEqual(coords[0], 0.5, places=6)
+
+        # Off-screen left and off-screen right while eyes stay open must preserve extreme values
+        left_ext = tracker.normalize_binocular_gaze(96, 196, 240, 240, 100, 140, 200, 240, 480)
+        right_ext = tracker.normalize_binocular_gaze(144, 244, 240, 240, 100, 140, 200, 240, 480)
+        self.assertLess(left_ext[0], 0.0)
+        self.assertGreater(right_ext[0], 1.0)
+
+        # Degenerate right eye falls back cleanly to valid left eye
+        fallback = tracker.normalize_binocular_gaze(100, 230, 240, 240, 100, 100, 200, 240, 480)
+        self.assertAlmostEqual(fallback[0], 0.75, places=6)
+
+    def test_extract_gaze_sample_gates_ema_on_head_turn(self):
+        class _LM:
+            def __init__(self, x, y):
+                self.x = x
+                self.y = y
+
+        def build_landmarks(nose_x_norm, r_iris_x_norm, l_iris_x_norm):
+            lms = [_LM(0.5, 0.5) for _ in range(478)]
+            lms[tracker.LEFT_FACE_EDGE] = _LM(0.3, 0.5)
+            lms[tracker.RIGHT_FACE_EDGE] = _LM(0.7, 0.5)
+            lms[tracker.NOSE_TIP] = _LM(nose_x_norm, 0.5)
+            lms[tracker.RIGHT_EYE_OUTER] = _LM(0.38, 0.45)
+            lms[tracker.RIGHT_EYE_INNER] = _LM(0.46, 0.45)
+            lms[tracker.LEFT_EYE_INNER] = _LM(0.54, 0.45)
+            lms[tracker.LEFT_EYE_OUTER] = _LM(0.62, 0.45)
+            for idx in tracker.RIGHT_IRIS:
+                lms[idx] = _LM(r_iris_x_norm, 0.45)
+            for idx in tracker.LEFT_IRIS:
+                lms[idx] = _LM(l_iris_x_norm, 0.45)
+            return lms
+
+        fx = tracker.EMAFilter(alpha=0.15)
+        fy = tracker.EMAFilter(alpha=0.15)
+
+        # Facing camera, looking far left beyond eye corner
+        sample_frontal = tracker.extract_gaze_sample(
+            build_landmarks(nose_x_norm=0.50, r_iris_x_norm=0.37, l_iris_x_norm=0.53),
+            640,
+            480,
+            fx,
+            fy,
+        )
+        self.assertTrue(sample_frontal["face_frontal"])
+        self.assertLess(sample_frontal["x"], 0.1)
+        ema_before_turn = fx.val
+
+        # Head turned sharply sideways with extreme opposite iris reading -> EMA must stay untouched
+        sample_turned = tracker.extract_gaze_sample(
+            build_landmarks(nose_x_norm=0.66, r_iris_x_norm=0.47, l_iris_x_norm=0.63),
+            640,
+            480,
+            fx,
+            fy,
+        )
+        self.assertFalse(sample_turned["face_frontal"])
+        self.assertGreater(abs(sample_turned["yaw"]), tracker.DEFAULT_MAX_HEAD_YAW)
+        self.assertAlmostEqual(fx.val, ema_before_turn, places=9)
+        self.assertAlmostEqual(sample_turned["x"], ema_before_turn, places=9)
+
 
 def run_benchmark(video_path: str | None, num_frames: int, export_dir: str):
     frames_bgr = []
