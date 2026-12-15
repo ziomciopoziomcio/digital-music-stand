@@ -29,27 +29,16 @@ New-Item -ItemType Directory -Force -Path $ChartsDir | Out-Null
 $env:DMS_EXPORT_DIR = $ResultsDir
 
 $packages = @(
-    "./server/internal/auth/...",
-    "./server/internal/admin/...",
-    "./server/internal/services/...",
-    "./client/profiles/...",
-    "./client/localdb/...",
-    "./client/network/...",
-    "./client/remote/...",
-    "./client/pdf/...",
-    "./client/audio/...",
-    "./client/plugins/...",
-    "./client/webserver/...",
-    "./client/eyetrack/...",
-    "./client/ui/...",
-    "./client/system/...",
+    "./contracts/...",
+    "./server/...",
+    "./client/...",
     "./mobile/..."
 )
 
 $goTestExit = 0
 if (-not $SkipRaceTests) {
-    Write-Host "==> Running full Go test suite with -race..."
-    $goTestOut = & go test -v -race @packages 2>&1
+    Write-Host "==> Running full Go test suite with -race -count=1..."
+    $goTestOut = & go test -v -race -count=1 @packages 2>&1
     $goTestExit = $LASTEXITCODE
     $goTestOut | Out-File -FilePath (Join-Path $ResultsDir "go_test.log") -Encoding utf8
 }
@@ -104,6 +93,10 @@ $pyOut = & $PythonBin "$RootDir\client\eyetrack\test_tracker.py" --benchmark-syn
 $pyExit = $LASTEXITCODE
 $pyOut | Out-File -FilePath (Join-Path $ResultsDir "eyetrack_py.log") -Encoding utf8
 
+Write-Host "==> Generating 300 DPI PNG/PDF charts..."
+& $PythonBin "$RootDir\scripts\plot_results.py" --results-dir $ResultsDir --charts-dir $ChartsDir
+$plotExit = $LASTEXITCODE
+
 Write-Host "==> Writing summary.json..."
 & $PythonBin -c @"
 import csv, json, os, platform
@@ -124,6 +117,7 @@ summary = {
     'eval_tests_exit_code': int('$evalExit'),
     'go_bench_exit_code': int('$benchExit'),
     'eyetrack_py_exit_code': int('$pyExit'),
+    'plot_exit_code': int('$plotExit'),
     'livesync_latency': load_csv('livesync_latency.csv'),
     'pdf_latency_summary': load_csv('pdf_latency_summary.csv'),
     'tuner_accuracy': load_csv('tuner_accuracy.csv'),
@@ -134,8 +128,7 @@ with open(os.path.join(res, 'summary.json'), 'w', encoding='utf-8') as f:
     json.dump(summary, f, indent=2)
 "@
 
-Write-Host "==> Generating 300 DPI PNG/PDF charts..."
-& $PythonBin "$RootDir\scripts\plot_results.py" --results-dir $ResultsDir --charts-dir $ChartsDir
-$plotExit = $LASTEXITCODE
-
 Write-Host "Completed. Results in $ResultsDir (go_test=$goTestExit eval=$evalExit bench=$benchExit py=$pyExit plot=$plotExit)"
+if ($goTestExit -ne 0 -or $evalExit -ne 0 -or $benchExit -ne 0 -or $pyExit -ne 0 -or $plotExit -ne 0) {
+    exit 1
+}
