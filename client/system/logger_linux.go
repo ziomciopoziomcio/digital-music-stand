@@ -5,9 +5,16 @@ package system
 import (
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func redirectStderr(f *os.File) {
-	_ = syscall.Dup2(int(f.Fd()), int(os.Stderr.Fd()))
-	_ = syscall.Dup2(int(f.Fd()), int(os.Stdout.Fd()))
+	fd := int(f.Fd())
+	if fd != int(syscall.Stderr) {
+		_ = unix.Dup2(fd, int(syscall.Stderr))
+	}
+	if fd != int(syscall.Stdout) {
+		_ = unix.Dup2(fd, int(syscall.Stdout))
+	}
 }
