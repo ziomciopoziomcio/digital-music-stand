@@ -1,4 +1,5 @@
-name: Backend CI
+name: Backend & Workspace CI
+
 on:
   push:
     branches:
@@ -9,14 +10,17 @@ on:
       - main
       - master
 
-jobs:
-  build-and-check:
-    name: Build & Format check
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
-    defaults:
-      run:
-        working-directory: ./server
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Contracts & Server (vet, race, build)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
@@ -25,22 +29,116 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.0'
-          cache-dependency-path: server/go.sum
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            go.work.sum
+            contracts/go.sum
+            server/go.sum
 
-      - name: Verify dependencies
+      - name: Verify server dependencies
+        working-directory: ./server
         run: go mod verify
 
-      - name: Check code formatting
+      - name: Check Go formatting (contracts & server)
         run: |
-          if [ -n "$(gofmt -l .)" ]; then
-            echo "Code is not formatted. Please run 'go fmt' to format the code."
-            go fmt -d .
+          set -euo pipefail
+          UNFORMATTED="$(gofmt -l contracts server)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Code is not formatted. Please run 'gofmt -w' on:"
+            echo "$UNFORMATTED"
+            gofmt -d contracts server
             exit 1
           fi
 
-      - name: Run go vet
-        run: go vet ./...
+      - name: Run go vet (contracts & server)
+        run: |
+          set -euo pipefail
+          (cd contracts && go vet ./...)
+          (cd server && go vet ./...)
 
-      - name: Build the server
+      - name: Run server tests with -race
+        working-directory: ./server
+        run: go test -race -count=1 ./...
+
+      - name: Build server binary
+        working-directory: ./server
         run: go build -v ./cmd/api
+
+  client-and-mobile:
+    name: Client & Mobile (vet, race, build)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI/X11 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgl1-mesa-dev libegl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            go.work.sum
+            contracts/go.sum
+            client/go.sum
+            mobile/go.sum
+
+      - name: Verify client & mobile dependencies
+        run: |
+          set -euo pipefail
+          (cd client && go mod verify)
+          (cd mobile && go mod verify)
+
+      - name: Check Go formatting (client & mobile)
+        run: |
+          set -euo pipefail
+          UNFORMATTED="$(gofmt -l client mobile)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Code is not formatted. Please run 'gofmt -w' on:"
+            echo "$UNFORMATTED"
+            gofmt -d client mobile
+            exit 1
+          fi
+
+      - name: Run go vet (client & mobile)
+        run: |
+          set -euo pipefail
+          (cd client && go vet ./...)
+          (cd mobile && go vet ./...)
+
+      - name: Run client & mobile tests with -race
+        run: |
+          set -euo pipefail
+          (cd client && go test -race -count=1 ./...)
+          (cd mobile && go test -race -count=1 ./...)
+
+      - name: Build client, updater & mobile binaries
+        run: |
+          set -euo pipefail
+          (cd client && go build -v . ./cmd/updater)
+          (cd mobile && go build -v .)
+
+  eyetrack-python:
+    name: Python Eye-Tracking Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy opencv-python-headless
+
+      - name: Run eyetrack unit tests
+        run: python client/eyetrack/test_tracker.py

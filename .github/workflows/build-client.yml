@@ -6,11 +6,59 @@ on:
       - 'client-v*'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-release:
+  test:
+    name: Client Go & Python Tests
     runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI/X11 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgl1-mesa-dev libegl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            go.work.sum
+            contracts/go.sum
+            client/go.sum
+
+      - name: Run go vet & tests with -race
+        working-directory: ./client
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python eyetrack tests
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install numpy opencv-python-headless
+          python client/eyetrack/test_tracker.py
+
+  build-and-release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Code
@@ -19,17 +67,26 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.0'
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            go.work.sum
+            contracts/go.sum
+            client/go.sum
 
       - name: Prepare monorepo for fyne-cross
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          rm -rf client/contracts
           cp -r contracts client/contracts
-          
-          sed -i 's/var AppVersion = .*/var AppVersion = "${{ github.ref_name }}"/g' client/main.go
-          
+
+          sed -i "s|^var AppVersion = .*|var AppVersion = \"${RELEASE_TAG}\"|" client/main.go
+          grep -Fq "var AppVersion = \"${RELEASE_TAG}\"" client/main.go
+
           cd client
-          go mod edit -replace github.com/ziomciopoziomcio/digital-music-stand/contracts=./contracts
-          go mod tidy
+          GOWORK=off go mod edit -replace github.com/ziomciopoziomcio/digital-music-stand/contracts=./contracts
+          GOWORK=off go mod tidy
 
       - name: Install fyne-cross
         run: go install github.com/fyne-io/fyne-cross@latest
@@ -39,32 +96,49 @@ jobs:
         run: |
           fyne-cross windows -arch=amd64 -dir=client -name=dms-windows-amd64 -debug -app-id=com.digitalmusicstand.client --pull
 
-      # 2. LLinux (64-bit)
+      # 2. Linux (64-bit)
       - name: Build Linux amd64
         run: |
-          fyne-cross linux -arch=amd64 -dir=client -name=dms-linux-amd64 -debug -app-id=com.digitalmusicstand.client
+          fyne-cross linux -arch=amd64 -dir=client -name=dms-linux-amd64 -debug -app-id=com.digitalmusicstand.client --pull
 
       # 3. Linux (ARM 64-bit)
-      #- name: Build Linux arm64
-      #  run: |
-      #    fyne-cross linux -arch=arm64 -dir=client -name=dms-linux-arm64 -debug -app-id=com.digitalmusicstand.client
-          
+      - name: Build Linux arm64
+        run: |
+          fyne-cross linux -arch=arm64 -dir=client -name=dms-linux-arm64 -debug -app-id=com.digitalmusicstand.client --pull
+
       - name: Extract raw Linux binaries
         run: |
+          set -euo pipefail
           cd client
-          
+
           AMD_TAR=$(find fyne-cross -name "dms-linux-amd64.tar.xz" | head -n 1)
-          
-          mkdir -p tmp_extract
+          ARM_TAR=$(find fyne-cross -name "dms-linux-arm64.tar.xz" | head -n 1)
+          test -n "$AMD_TAR"
+          test -n "$ARM_TAR"
+
           mkdir -p fyne-cross/bin/linux-amd64
-          
+          mkdir -p fyne-cross/bin/linux-arm64
+
+          mkdir -p tmp_extract
           tar -xf "$AMD_TAR" -C tmp_extract/
           AMD_BIN=$(find tmp_extract -type f -path "*/bin/*" | head -n 1)
+          test -n "$AMD_BIN"
           mv "$AMD_BIN" fyne-cross/bin/linux-amd64/dms-linux-amd64
-          
-          rm -rf tmp_extract/*
-          
+          rm -rf tmp_extract
+
+          mkdir -p tmp_extract
+          tar -xf "$ARM_TAR" -C tmp_extract/
+          ARM_BIN=$(find tmp_extract -type f -path "*/bin/*" | head -n 1)
+          test -n "$ARM_BIN"
+          mv "$ARM_BIN" fyne-cross/bin/linux-arm64/dms-linux-arm64
+          rm -rf tmp_extract
+
           chmod +x fyne-cross/bin/linux-amd64/dms-linux-amd64
+          chmod +x fyne-cross/bin/linux-arm64/dms-linux-arm64
+
+          test -f fyne-cross/bin/windows-amd64/dms-windows-amd64.exe
+          test -f fyne-cross/bin/linux-amd64/dms-linux-amd64
+          test -f fyne-cross/bin/linux-arm64/dms-linux-arm64
 
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
@@ -72,6 +146,7 @@ jobs:
           files: |
             client/fyne-cross/bin/windows-amd64/dms-windows-amd64.exe
             client/fyne-cross/bin/linux-amd64/dms-linux-amd64
+            client/fyne-cross/bin/linux-arm64/dms-linux-arm64
           name: Release ${{ github.ref_name }}
           draft: false
           prerelease: false

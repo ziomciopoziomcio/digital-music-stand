@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ziomciopoziomcio/digital-music-stand/contracts/gen/syncpb"
@@ -13,12 +14,23 @@ import (
 type streamWrapper struct {
 	stream syncpb.LiveSyncService_SyncConcertStreamServer
 	mu     sync.Mutex
+	closed bool
+}
+
+func (w *streamWrapper) send(resp *syncpb.SyncResponse) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return io.ErrClosedPipe
+	}
+	return w.stream.Send(resp)
 }
 
 type LiveSyncService struct {
 	syncpb.UnimplementedLiveSyncServiceServer
 	mu          sync.RWMutex
 	connections map[string]map[string]*streamWrapper
+	nextConnID  atomic.Uint64
 }
 
 func NewLiveSyncService() *LiveSyncService {
@@ -39,7 +51,7 @@ func (s *LiveSyncService) SyncConcertStream(stream syncpb.LiveSyncService_SyncCo
 		return err
 	}
 
-	connID := fmt.Sprintf("%s-%d-%d", concertID, authUserID, time.Now().UnixNano())
+	connID := fmt.Sprintf("%s-%d-%d", concertID, authUserID, s.nextConnID.Add(1))
 	wrapper := &streamWrapper{stream: stream}
 
 	s.mu.Lock()
@@ -56,6 +68,10 @@ func (s *LiveSyncService) SyncConcertStream(stream syncpb.LiveSyncService_SyncCo
 			delete(s.connections, concertID)
 		}
 		s.mu.Unlock()
+
+		wrapper.mu.Lock()
+		wrapper.closed = true
+		wrapper.mu.Unlock()
 	}()
 
 	s.broadcast(concertID, uint32(authUserID), req)
@@ -74,12 +90,16 @@ func (s *LiveSyncService) SyncConcertStream(stream syncpb.LiveSyncService_SyncCo
 
 func (s *LiveSyncService) broadcast(concertID string, senderID uint32, req *syncpb.SyncRequest) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	streams, ok := s.connections[concertID]
 	if !ok {
+		s.mu.RUnlock()
 		return
 	}
+	targets := make([]*streamWrapper, 0, len(streams))
+	for _, w := range streams {
+		targets = append(targets, w)
+	}
+	s.mu.RUnlock()
 
 	resp := &syncpb.SyncResponse{
 		ConcertId:    req.GetConcertId(),
@@ -91,11 +111,10 @@ func (s *LiveSyncService) broadcast(concertID string, senderID uint32, req *sync
 		IsAccent:     req.GetIsAccent(),
 		IsLeader:     req.GetIsLeader(),
 		TimestampMs:  time.Now().UnixMilli(),
+		Payload:      req.GetPayload(),
 	}
 
-	for _, w := range streams {
-		w.mu.Lock()
-		_ = w.stream.Send(resp)
-		w.mu.Unlock()
+	for _, w := range targets {
+		_ = w.send(resp)
 	}
 }

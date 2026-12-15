@@ -91,10 +91,80 @@ func (m *DBManager) resolvedScoresDir() string {
 	return "./scores"
 }
 
+func sqliteDSNWithForeignKeys(dbPath string) string {
+	if strings.Contains(dbPath, "_foreign_keys=") || strings.Contains(dbPath, "_fk=") {
+		return dbPath
+	}
+	if strings.Contains(dbPath, "?") {
+		return dbPath + "&_foreign_keys=on"
+	}
+	return dbPath + "?_foreign_keys=on"
+}
+
+func migrateConcertItemsForeignKeys(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA foreign_key_list(concert_items)")
+	if err != nil {
+		return fmt.Errorf("failed to inspect concert_items foreign keys: %w", err)
+	}
+	hasScoreFK := false
+	for rows.Next() {
+		var id, seq int
+		var table, from, to, onUpdate, onDelete, match string
+		if err := rows.Scan(&id, &seq, &table, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan concert_items foreign keys: %w", err)
+		}
+		if table == "scores" {
+			hasScoreFK = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if !hasScoreFK {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`
+		CREATE TABLE concert_items_new (
+			id TEXT PRIMARY KEY,
+			concert_id TEXT NOT NULL,
+			sort_order INTEGER NOT NULL,
+			score_id TEXT,
+			break_min INTEGER,
+			custom_title TEXT NOT NULL DEFAULT '',
+			FOREIGN KEY(concert_id) REFERENCES concerts(id) ON DELETE CASCADE
+		);
+		INSERT INTO concert_items_new (id, concert_id, sort_order, score_id, break_min, custom_title)
+		SELECT id, concert_id, sort_order, score_id, break_min, custom_title FROM concert_items;
+		DROP TABLE concert_items;
+		ALTER TABLE concert_items_new RENAME TO concert_items;
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to migrate concert_items foreign keys: %w", err)
+	}
+
+	return tx.Commit()
+}
+
 func NewDBManager(dbPath string) (*DBManager, error) {
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite3", sqliteDSNWithForeignKeys(dbPath))
 	if err != nil {
 		return nil, err
+	}
+
+	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failed to enable foreign keys: %w", err)
 	}
 
 	query := `
@@ -121,8 +191,7 @@ func NewDBManager(dbPath string) (*DBManager, error) {
 		sort_order INTEGER NOT NULL,
 		score_id TEXT,
 		break_min INTEGER,
-		FOREIGN KEY(concert_id) REFERENCES concerts(id) ON DELETE CASCADE,
-		FOREIGN KEY(score_id) REFERENCES scores(id) ON DELETE CASCADE
+		FOREIGN KEY(concert_id) REFERENCES concerts(id) ON DELETE CASCADE
 	);
 	CREATE TABLE IF NOT EXISTS notifications (
 		id TEXT PRIMARY KEY,
@@ -137,11 +206,13 @@ func NewDBManager(dbPath string) (*DBManager, error) {
 	);`
 
 	if _, err := db.Exec(query); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed to create tables: %w", err)
 	}
 
 	DBM := &DBManager{db: db}
 	if err := DBM.InitRecordingsTable(); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed to create recordings table: %w", err)
 	}
 
@@ -150,6 +221,11 @@ func NewDBManager(dbPath string) (*DBManager, error) {
 	_, _ = db.Exec("ALTER TABLE concerts ADD COLUMN local_alias TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE concerts ADD COLUMN can_edit INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE concert_items ADD COLUMN custom_title TEXT NOT NULL DEFAULT ''")
+
+	if err := migrateConcertItemsForeignKeys(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	return DBM, nil
 }

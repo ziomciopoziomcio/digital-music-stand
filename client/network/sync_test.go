@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeDownloadStream struct {
@@ -105,8 +106,7 @@ func (f *fakeScoreServiceClient) ListMyScores(ctx context.Context, in *scorepb.L
 	defer f.mu.Unlock()
 	var list []*scorepb.Score
 	for _, rec := range f.scores {
-		cp := *rec.meta
-		list = append(list, &cp)
+		list = append(list, proto.Clone(rec.meta).(*scorepb.Score))
 	}
 	return &scorepb.ListMyScoresResponse{Scores: list}, nil
 }

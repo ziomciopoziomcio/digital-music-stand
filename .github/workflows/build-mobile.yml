@@ -6,11 +6,48 @@ on:
       - 'mobile-v*'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-release:
+  test:
+    name: Mobile Go Tests
     runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI/X11 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgl1-mesa-dev libegl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            go.work.sum
+            contracts/go.sum
+            client/go.sum
+            mobile/go.sum
+
+      - name: Run go vet & tests with -race
+        working-directory: ./mobile
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -count=1 ./...
+
+  build-and-release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Code
@@ -19,17 +56,33 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.0'
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            go.work.sum
+            contracts/go.sum
+            client/go.sum
+            mobile/go.sum
 
       - name: Prepare monorepo for fyne-cross
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          rm -rf mobile/contracts mobile/client
           cp -r contracts mobile/contracts
-          
-          sed -i 's/var AppVersion = .*/var AppVersion = "${{ github.ref_name }}"/g' mobile/main.go
-          
+          mkdir -p mobile/client
+          tar --exclude='./fyne-cross' --exclude='./tmp' --exclude='./contracts' --exclude='./scores' -cf - -C client . | tar -xf - -C mobile/client
+
+          if grep -q '^var AppVersion =' mobile/main.go; then
+            sed -i "s|^var AppVersion = .*|var AppVersion = \"${RELEASE_TAG}\"|" mobile/main.go
+            grep -Fq "var AppVersion = \"${RELEASE_TAG}\"" mobile/main.go
+          fi
+
           cd mobile
-          go mod edit -replace github.com/ziomciopoziomcio/digital-music-stand/contracts=./contracts
-          go mod tidy
+          GOWORK=off go mod edit \
+            -replace github.com/ziomciopoziomcio/digital-music-stand/contracts=./contracts \
+            -replace github.com/ziomciopoziomcio/digital-music-stand/client=./client
+          GOWORK=off go mod tidy
 
       - name: Install fyne-cross
         run: go install github.com/fyne-io/fyne-cross@latest
@@ -40,8 +93,11 @@ jobs:
 
       - name: Locate and prepare APK
         run: |
+          set -euo pipefail
           APK_PATH=$(find . -name "*.apk" | head -n 1)
+          test -n "$APK_PATH"
           mv "$APK_PATH" dms-pilot.apk
+          test -f dms-pilot.apk
 
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
