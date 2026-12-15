@@ -45,8 +45,16 @@ func (p *BehringerXAirPlugin) sendOSC(address string, arg interface{}) error {
 			msg.Append(v)
 		case int:
 			msg.Append(int32(v))
+		case int32:
+			msg.Append(v)
+		case int64:
+			msg.Append(v)
+		case bool:
+			msg.Append(v)
 		case string:
 			msg.Append(v)
+		default:
+			return fmt.Errorf("unsupported OSC argument type %T", arg)
 		}
 	}
 	return client.Send(msg)

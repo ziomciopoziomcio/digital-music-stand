@@ -16,15 +16,15 @@ import (
 const (
 	gwlpWndProc = ^uintptr(3) // -4 (GWLP_WNDPROC)
 
-	wmDestroy                      = 0x0002
-	wmNcDestroy                    = 0x0082
-	wmMouseMove                    = 0x0200
-	wmLButtonDown                  = 0x0201
-	wmLButtonUp                    = 0x0202
-	wmPointerUpdate                = 0x0245
-	wmPointerDown                  = 0x0246
-	wmPointerUp                    = 0x0247
-	wmPointerCaptureChanged        = 0x024C
+	wmDestroy                        = 0x0002
+	wmNcDestroy                      = 0x0082
+	wmMouseMove                      = 0x0200
+	wmLButtonDown                    = 0x0201
+	wmLButtonUp                      = 0x0202
+	wmPointerUpdate                  = 0x0245
+	wmPointerDown                    = 0x0246
+	wmPointerUp                      = 0x0247
+	wmPointerCaptureChanged          = 0x024C
 	wmTabletQuerySystemGestureStatus = 0x02CC
 
 	mkLButton uintptr = 0x0001
@@ -35,11 +35,11 @@ const (
 	miWpSignature     uintptr = 0xFF515700
 	miWpSignatureMask uintptr = 0xFFFFFF00
 
-	tabletDisablePressAndHold    uint32 = 0x00000001
-	tabletDisableTouchSwitch     uint32 = 0x00008000
-	tabletDisableFlicks          uint32 = 0x00010000
-	tabletDisableSmoothScrolling uint32 = 0x00080000
-	tabletDisableAllTouchGestures       = tabletDisablePressAndHold | tabletDisableTouchSwitch | tabletDisableFlicks | tabletDisableSmoothScrolling
+	tabletDisablePressAndHold     uint32 = 0x00000001
+	tabletDisableTouchSwitch      uint32 = 0x00008000
+	tabletDisableFlicks           uint32 = 0x00010000
+	tabletDisableSmoothScrolling  uint32 = 0x00080000
+	tabletDisableAllTouchGestures        = tabletDisablePressAndHold | tabletDisableTouchSwitch | tabletDisableFlicks | tabletDisableSmoothScrolling
 
 	touchSlopPx         int64 = 12
 	parkCursorCoord     int32 = -1

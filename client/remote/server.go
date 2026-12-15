@@ -19,6 +19,7 @@ import (
 	"github.com/ziomciopoziomcio/digital-music-stand/client/webserver"
 	"github.com/ziomciopoziomcio/digital-music-stand/contracts/gen/syncpb"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type ConcertState struct {
@@ -56,6 +57,16 @@ type PairRequest struct {
 type p2pStreamWrapper struct {
 	stream syncpb.LiveSyncService_SyncConcertStreamServer
 	mu     sync.Mutex
+	closed bool
+}
+
+func (w *p2pStreamWrapper) send(resp *syncpb.SyncResponse) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return io.ErrClosedPipe
+	}
+	return w.stream.Send(resp)
 }
 
 type Server struct {
@@ -80,12 +91,12 @@ type Server struct {
 	activeCID        string
 	udpDiscoveryConn *net.UDPConn
 	p2pListenConn    *net.UDPConn
+	stopped          bool
 	stopChan         chan struct{}
 	stopOnce         sync.Once
 }
 
 func NewServer(port int, db *localdb.DBManager, profileName string) *Server {
-	rand.Seed(time.Now().UnixNano())
 	return &Server{
 		PIN:             fmt.Sprintf("%04d", rand.Intn(10000)),
 		CommandChan:     make(chan Command, 20),
@@ -147,6 +158,11 @@ func (s *Server) Start() {
 	if err == nil {
 		tcpAddr, ok := lis.Addr().(*net.TCPAddr)
 		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			_ = lis.Close()
+			return
+		}
 		if ok && tcpAddr.Port > 0 {
 			s.grpcPort = tcpAddr.Port
 		}
@@ -165,6 +181,7 @@ func (s *Server) Stop() {
 		close(s.stopChan)
 	})
 	s.mu.Lock()
+	s.stopped = true
 	httpSrv := s.server
 	gs := s.grpcServer
 	udpDisc := s.udpDiscoveryConn
@@ -285,6 +302,11 @@ func (s *Server) p2pListenLoop() {
 	}
 
 	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	s.p2pListenConn = conn
 	s.mu.Unlock()
 	defer conn.Close()
@@ -337,8 +359,7 @@ func cloneSyncResponse(src *syncpb.SyncResponse) *syncpb.SyncResponse {
 	if src == nil {
 		return nil
 	}
-	cp := *src
-	return &cp
+	return proto.Clone(src).(*syncpb.SyncResponse)
 }
 
 func (s *Server) SyncConcertStream(stream syncpb.LiveSyncService_SyncConcertStreamServer) error {
@@ -366,12 +387,14 @@ func (s *Server) SyncConcertStream(stream syncpb.LiveSyncService_SyncConcertStre
 			}
 		}
 		s.mu.Unlock()
+
+		wrapper.mu.Lock()
+		wrapper.closed = true
+		wrapper.mu.Unlock()
 	}()
 
 	if cached != nil {
-		wrapper.mu.Lock()
-		_ = wrapper.stream.Send(cached)
-		wrapper.mu.Unlock()
+		_ = wrapper.send(cached)
 	}
 
 	for {
@@ -388,9 +411,7 @@ func (s *Server) SyncConcertStream(stream syncpb.LiveSyncService_SyncConcertStre
 			stateResp := cloneSyncResponse(s.lastLeaderState[cid])
 			s.mu.RUnlock()
 			if stateResp != nil {
-				wrapper.mu.Lock()
-				_ = wrapper.stream.Send(stateResp)
-				wrapper.mu.Unlock()
+				_ = wrapper.send(stateResp)
 			}
 			continue
 		}
@@ -418,9 +439,7 @@ func (s *Server) SyncConcertStream(stream syncpb.LiveSyncService_SyncConcertStre
 		s.mu.RUnlock()
 
 		for _, w := range targets {
-			w.mu.Lock()
-			_ = w.stream.Send(resp)
-			w.mu.Unlock()
+			_ = w.send(resp)
 		}
 	}
 }
@@ -453,9 +472,7 @@ func (s *Server) BroadcastLocal(req *syncpb.SyncRequest) {
 	s.mu.Unlock()
 
 	for _, w := range targets {
-		w.mu.Lock()
-		_ = w.stream.Send(resp)
-		w.mu.Unlock()
+		_ = w.send(resp)
 	}
 }
 
@@ -599,6 +616,11 @@ func (s *Server) startUDPDiscovery() {
 		return
 	}
 	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	s.udpDiscoveryConn = conn
 	s.mu.Unlock()
 	defer conn.Close()
