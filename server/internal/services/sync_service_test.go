@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -332,4 +333,66 @@ func TestLiveSyncService_DisconnectCleanup(t *testing.T) {
 	if got.GetAction() != syncpb.ActionType_NEXT_PAGE || got.GetPageNumber() != 42 {
 		t.Fatalf("f2 did not receive message after f1 disconnect: %+v", got)
 	}
+}
+
+func TestLiveSyncService_ConcurrentJoinDisconnectAndBroadcast(t *testing.T) {
+	addr, tokens := startTestSyncServer(t, 4)
+
+	const concertID = "concert-race"
+	leader := connectSyncClient(t, addr, tokens[0], concertID, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				_ = leader.stream.Send(&syncpb.SyncRequest{
+					ConcertId:  concertID,
+					Action:     syncpb.ActionType_STATE_UPDATE,
+					PageNumber: 1,
+					IsLeader:   true,
+					Payload:    "running",
+				})
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}()
+
+	for i := 1; i < len(tokens); i++ {
+		wg.Add(1)
+		go func(tok string) {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+					if err != nil {
+						continue
+					}
+					sctx, scancel := context.WithCancel(metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+tok)))
+					stream, err := syncpb.NewLiveSyncServiceClient(conn).SyncConcertStream(sctx)
+					if err == nil {
+						_ = stream.Send(&syncpb.SyncRequest{
+							ConcertId: concertID,
+							Action:    syncpb.ActionType_REQUEST_STATE,
+						})
+						time.Sleep(3 * time.Millisecond)
+						_ = stream.CloseSend()
+					}
+					scancel()
+					_ = conn.Close()
+				}
+			}
+		}(tokens[i])
+	}
+
+	wg.Wait()
 }

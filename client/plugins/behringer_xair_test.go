@@ -31,11 +31,11 @@ func startMockOSCServer(t *testing.T) *mockOSCServer {
 		conn: conn,
 		port: conn.LocalAddr().(*net.UDPAddr).Port,
 		vals: map[string]interface{}{
-			"/lr/mix/fader":      float32(0.75),
-			"/bus/1/mix/fader":   float32(0.50),
+			"/lr/mix/fader":       float32(0.75),
+			"/bus/1/mix/fader":    float32(0.50),
 			"/ch/03/mix/02/level": float32(0.40),
-			"/ch/03/config/name": "Lead Voc",
-			"/bus/2/config/name": "IEM Drums",
+			"/ch/03/config/name":  "Lead Voc",
+			"/bus/2/config/name":  "IEM Drums",
 		},
 		done: make(chan struct{}),
 	}
@@ -164,16 +164,36 @@ func TestBehringerXAirPlugin_MuteMainArgumentFraming(t *testing.T) {
 	}
 	defer func() { _ = p.Disconnect() }()
 
+	waitForValue := func(addr string, want interface{}) {
+		t.Helper()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			srv.mu.Lock()
+			val, exists := srv.vals[addr]
+			srv.mu.Unlock()
+			if exists && val == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		srv.mu.Lock()
+		val, exists := srv.vals[addr]
+		srv.mu.Unlock()
+		t.Fatalf("%s did not receive %#v (got exists=%v val=%#v)", addr, want, exists, val)
+	}
+
 	if err := p.MuteMain(true); err != nil {
 		t.Fatalf("MuteMain(true): %v", err)
 	}
-	time.Sleep(25 * time.Millisecond)
+	waitForValue("/lr/mix/on", int32(0))
 
-	srv.mu.Lock()
-	muteVal, exists := srv.vals["/lr/mix/on"]
-	srv.mu.Unlock()
-	if !exists || muteVal != int32(0) {
-		t.Fatalf("MuteMain(true) did not deliver int32(0) argument to /lr/mix/on (got exists=%v val=%#v; sendOSC type switch omits case int32)", exists, muteVal)
+	if err := p.MuteMain(false); err != nil {
+		t.Fatalf("MuteMain(false): %v", err)
+	}
+	waitForValue("/lr/mix/on", int32(1))
+
+	if err := p.sendOSC("/lr/mix/on", struct{}{}); err == nil {
+		t.Fatalf("expected error for unsupported OSC argument type")
 	}
 }
 

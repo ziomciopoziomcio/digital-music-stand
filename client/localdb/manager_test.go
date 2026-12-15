@@ -1,6 +1,7 @@
 package localdb
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -204,6 +205,63 @@ func TestDBManager_OnDeleteCascade(t *testing.T) {
 	}
 	if afterCount != 0 {
 		t.Fatalf("ON DELETE CASCADE not enforced: %d orphaned rows remain in concert_items after HardDeleteConcert (likely missing PRAGMA foreign_keys = ON)", afterCount)
+	}
+}
+
+func TestDBManager_ForeignKeysEnabledAcrossPoolAndSharedScoreRef(t *testing.T) {
+	mgr := openLocalTestDB(t)
+
+	// Verify PRAGMA foreign_keys is enabled on multiple concurrently held pooled connections.
+	ctx := context.Background()
+	c1, err := mgr.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("acquire conn 1: %v", err)
+	}
+	defer c1.Close()
+
+	c2, err := mgr.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("acquire conn 2: %v", err)
+	}
+	defer c2.Close()
+
+	for i, c := range []*struct {
+		name string
+		exec func() (int, error)
+	}{
+		{"conn1", func() (int, error) {
+			var fk int
+			return fk, c1.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk)
+		}},
+		{"conn2", func() (int, error) {
+			var fk int
+			return fk, c2.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk)
+		}},
+	} {
+		fk, err := c.exec()
+		if err != nil || fk != 1 {
+			t.Fatalf("%s (#%d) expected PRAGMA foreign_keys = 1, got %d (err=%v)", c.name, i, fk, err)
+		}
+	}
+
+	// SyncConcertFromServer must accept a remote score_id not yet present in local scores.
+	remoteScoreID := "shared-score-not-local"
+	err = mgr.SyncConcertFromServer("c-shared", "Shared Concert", "Hall", "2026-06-01 20:00", "chk-1", []ConcertItem{
+		{ID: "ci-shared-1", SortOrder: 1, ScoreID: &remoteScoreID},
+	}, false, false)
+	if err != nil {
+		t.Fatalf("SyncConcertFromServer with non-local score_id failed: %v", err)
+	}
+
+	if err := mgr.HardDeleteConcert("c-shared"); err != nil {
+		t.Fatalf("HardDeleteConcert: %v", err)
+	}
+	var remaining int
+	if err := mgr.db.QueryRow("SELECT COUNT(*) FROM concert_items WHERE concert_id = 'c-shared'").Scan(&remaining); err != nil {
+		t.Fatalf("count remaining items: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 concert_items after HardDeleteConcert cascade, got %d", remaining)
 	}
 }
 
